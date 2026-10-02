@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Build a workspace's ``mira/`` store for the knowledge-layer mockups.
+
+Assembles, from files kept outside this repository:
+  * a MIRA JSON-LD export of a model specification  → graph/imported/<source>.jsonld
+  * a demo directory holding
+      local-records.jsonld          → graph/local.jsonld   (workbench-written records)
+      bindings.yaml                 → bindings.yaml
+      tx.jsonl                      → tx.jsonl
+      canvas-<board>.json           → canvas/<board>.json  (a board read as structure)
+  * a clone of MIRA-science/schema  → context.jsonld, shapes/mira.shacl, and a
+    SHACL run written to validation.json (needs rdflib + pyshacl; skipped without)
+
+Nothing here talks to a graph or a network: pins are recorded from what the
+inputs say about themselves. Design:
+docs/superpowers/specs/2026-10-02-knowledge-layer-design.md
+
+usage:
+  seed_knowledge_demo.py --workspace WS --spec-jsonld FILE --demo-dir DIR
+                         [--mira-schema DIR] [--source NAME]
+                         [--backdrop "PAGE NAME=workspace/relative/file.svg"]...
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import re
+import shutil
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from vivarium_workbench.lib import mira_store, mira_validate  # noqa: E402
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+
+def _viewbox(svg: Path) -> dict:
+    head = svg.open("r", errors="ignore").read(4000)
+    m = re.search(r'viewBox="([-\d.eE]+)[ ,]+([-\d.eE]+)[ ,]+([-\d.eE]+)[ ,]+([-\d.eE]+)"', head)
+    if not m:
+        raise SystemExit(f"no viewBox in {svg}")
+    x, y, w, h = (float(v) for v in m.groups())
+    return {"x": x, "y": y, "w": w, "h": h}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--workspace", required=True, type=Path)
+    ap.add_argument("--spec-jsonld", required=True, type=Path)
+    ap.add_argument("--demo-dir", required=True, type=Path)
+    ap.add_argument("--mira-schema", type=Path)
+    ap.add_argument("--source", default="aics-lumenoids")
+    ap.add_argument("--backdrop", action="append", default=[])
+    a = ap.parse_args()
+
+    ws = a.workspace.expanduser().resolve()
+    demo = a.demo_dir.expanduser().resolve()
+    root = mira_store.mira_dir(ws)
+    for sub in ("graph/imported", "canvas", "shapes", "assets"):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+
+    # 1. imported mirror — copied byte for byte; never edited in place
+    spec = a.spec_jsonld.expanduser().resolve()
+    mirror = root / "graph" / "imported" / f"{a.source}.jsonld"
+    shutil.copyfile(spec, mirror)
+    doc = json.loads(mirror.read_text())
+    dataset = next((r for r in doc["@graph"] if r.get("@type") == "schema:Dataset"), {})
+
+    # 2. local graph; charts that live outside the workspace are copied in
+    local = json.loads((demo / "local-records.jsonld").read_text())
+    for rec in local["@graph"]:
+        chart = rec.get("wb:chart")
+        if chart and not (ws / chart).is_file():
+            src = demo.parent / chart
+            if src.is_file():
+                dest = root / "assets" / src.name
+                shutil.copyfile(src, dest)
+                rec["wb:chart"] = str(dest.relative_to(ws))
+            else:
+                print(f"WARN chart not found, dropped: {chart}")
+                rec.pop("wb:chart")
+    (root / "graph" / "local.jsonld").write_text(json.dumps(local, ensure_ascii=False, indent=1))
+
+    # 3. side files
+    shutil.copyfile(demo / "bindings.yaml", root / "bindings.yaml")
+    shutil.copyfile(demo / "tx.jsonl", root / "tx.jsonl")
+
+    # 4. boards
+    boards = []
+    backdrops = dict(b.split("=", 1) for b in a.backdrop)
+    for src in sorted(demo.glob("canvas-*.json")):
+        board = json.loads(src.read_text())
+        board["backdrops"] = {}
+        for page, rel in backdrops.items():
+            svg = ws / rel
+            if any(p["name"] == page for p in board.get("pages", [])) and svg.is_file():
+                board["backdrops"][page] = {"path": rel, **_viewbox(svg)}
+            else:
+                print(f"WARN backdrop skipped: {page!r} -> {rel}")
+        name = src.stem.removeprefix("canvas-")
+        (root / "canvas" / f"{name}.json").write_text(json.dumps(board, ensure_ascii=False))
+        boards.append({"board": name, "title": board.get("title"), "uid": board.get("pageUid"),
+                       "pages": len(board.get("pages", [])), "sha256": _sha(src)})
+
+    # 5. MIRA context + shapes, and a validation run
+    report: dict = {"ran": False, "reason": "no --mira-schema given"}
+    if a.mira_schema:
+        schema = a.mira_schema.expanduser().resolve()
+        shutil.copyfile(schema / "mira.jsonld", root / "context.jsonld")
+        shutil.copyfile(schema / "mira.shacl", root / "shapes" / "mira.shacl")
+        prefixes = [v for c in doc["@context"] if isinstance(c, dict)
+                    for k, v in c.items() if k in ("roam", "spec", "wb") and isinstance(v, str)]
+        prefixes.append("http://schema.org/position")
+        report = mira_validate.validate(doc, schema / "mira.shacl", schema / "mira.ttl",
+                                        schema / "mira.jsonld", extension_prefixes=prefixes)
+        report["graph"] = f"imported/{a.source}"
+        report["shapes"] = "MIRA draft 0.1 (mira.shacl)"
+    report["checked_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (root / "validation.json").write_text(json.dumps(report, ensure_ascii=False, indent=1))
+
+    # 6. pins
+    last_check = next((t for t in reversed(mira_store.read_jsonl(root / "tx.jsonl"))
+                       if t.get("op") == "check"), None)
+    pins = {
+        "graph": {
+            "source": a.source, "root": dataset.get("wasDerivedFrom"),
+            "pinned_at": dataset.get("schema:dateCreated"),
+            "records": len(doc["@graph"]), "sha256": _sha(mirror),
+            "via": "MIRA JSON-LD export of a Roam subtree",
+            "staleness": ({"checked_at": last_check["ts"], "summary": last_check["summary"]}
+                          if last_check else None),
+        },
+        "boards": boards,
+    }
+    (root / "pins.json").write_text(json.dumps(pins, ensure_ascii=False, indent=1))
+
+    store = mira_store.load_store(ws)
+    assert store is not None
+    print(f"{root}: {len(store.nodes)} records in {len(store.graphs)} graphs, "
+          f"{len(store.relations)} relations, {len(boards)} board(s)")
+    if report.get("ran"):
+        print(f"SHACL: {report['results']} results, {report['unexpected']} unexpected")
+        return 1 if report["unexpected"] else 0
+    print(f"SHACL: not run ({report.get('reason')})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

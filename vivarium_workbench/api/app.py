@@ -88,6 +88,7 @@ from vivarium_workbench.lib import scaffold_mutations as _scaffold_mut
 from vivarium_workbench.lib import composite_state_views as _composite_state_views
 from vivarium_workbench.lib import analysis_viewers as _analysis_viewers
 from vivarium_workbench.lib import data_sources as _data_sources
+from vivarium_workbench.lib import knowledge_views as _knowledge_views
 from vivarium_workbench.lib import download_views as _download_views
 from vivarium_workbench.lib import analysis_outputs as _analysis_outputs
 from vivarium_workbench.lib import simulations_index as _simulations_index
@@ -439,6 +440,10 @@ _OPENAPI_TAGS = [
     {
         "name": "Visualizations",
         "description": "Visualization authoring, generation, and registration.",
+    },
+    {
+        "name": "Knowledge layer (mockup)",
+        "description": "Read-only views over the workspace MIRA store (mira/): discourse graph, model specification, canvas. See docs/superpowers/specs/2026-10-02-knowledge-layer-design.md.",
     },
     {
         "name": "Data, inputs & references",
@@ -2698,6 +2703,47 @@ def create_app() -> FastAPI:
         """
         body = _report_views.build_inputs(ws, investigation)
         return InputsPayload.model_validate(body)
+
+    # -----------------------------------------------------------------------
+    # Knowledge layer (MOCKUP): read-only projections of the workspace MIRA
+    # store under mira/. No write routes exist; propose / promote / pin / push
+    # are designed in docs/superpowers/specs/2026-10-02-knowledge-layer-design.md.
+    # Every route returns HTTP 200 with ``available: false`` when the workspace
+    # has no store.
+    # -----------------------------------------------------------------------
+    @app.get("/api/knowledge/graph", tags=["Knowledge layer (mockup)"],
+             summary="Discourse-graph view: claims with support tiers, evidence, backlog, write-back queue")
+    def knowledge_graph(ws: Path = Depends(get_workspace)) -> JSONResponse:
+        return JSONResponse(_knowledge_views.build(ws, "graph"))
+
+    @app.get("/api/knowledge/spec", tags=["Knowledge layer (mockup)"],
+             summary="Model-specification view: inputs ledger, readouts, decisions, requests, stages, lint")
+    def knowledge_spec(ws: Path = Depends(get_workspace)) -> JSONResponse:
+        return JSONResponse(_knowledge_views.build(ws, "spec"))
+
+    @app.get("/api/knowledge/canvas", tags=["Knowledge layer (mockup)"],
+             summary="A pinned board as structure, each shape joined to its store record")
+    def knowledge_canvas(board: Optional[str] = None,
+                         ws: Path = Depends(get_workspace)) -> JSONResponse:
+        return JSONResponse(_knowledge_views.build(ws, "canvas", board=board))
+
+    @app.get("/api/mira/summary", tags=["Knowledge layer (mockup)"],
+             summary="MIRA store: counts, named graphs, accounts, pins, validation, transactions")
+    def mira_summary(ws: Path = Depends(get_workspace)) -> JSONResponse:
+        return JSONResponse(_knowledge_views.build(ws, "store"))
+
+    @app.get("/api/mira/nodes", tags=["Knowledge layer (mockup)"],
+             summary="MIRA store: list records by class, graph or text")
+    def mira_nodes(cls: Optional[str] = None, q: Optional[str] = None,
+                   graph: Optional[str] = None,
+                   ws: Path = Depends(get_workspace)) -> JSONResponse:
+        return JSONResponse(_knowledge_views.build(ws, "nodes", cls=cls, q=q, graph=graph))
+
+    @app.get("/api/mira/node", tags=["Knowledge layer (mockup)"],
+             summary="MIRA store: one record with its relations and bindings")
+    def mira_node(id: str, ws: Path = Depends(get_workspace)) -> JSONResponse:  # noqa: A002
+        body = _knowledge_views.build(ws, "node", node_id=id)
+        return JSONResponse(body, status_code=200 if body.get("node") or not body.get("available") else 404)
 
     @app.get(
         "/api/investigation/{slug}",

@@ -1,0 +1,599 @@
+"""View builders for the knowledge-layer pages (Graph, Spec, Canvas, MIRA store).
+
+Each function is a pure projection of a loaded :class:`mira_store.Store` plus the
+side files in ``mira/`` — no network, no writes. The browser renders what these
+return; it derives nothing itself.
+
+Design: docs/superpowers/specs/2026-10-02-knowledge-layer-design.md (§5).
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Optional
+
+from vivarium_workbench.lib import mira_store as ms
+from vivarium_workbench.lib.mira_store import Store, as_list, types_of
+
+#: What the write routes would be. Listed on the MIRA store page; none exist yet.
+API_SURFACE = [
+    {"method": "GET", "route": "/api/mira/summary", "who": "all", "live": True,
+     "does": "counts, named graphs, pins, validation, transactions"},
+    {"method": "GET", "route": "/api/mira/nodes", "who": "all", "live": True,
+     "does": "list records by class or text"},
+    {"method": "GET", "route": "/api/mira/node?id=", "who": "all", "live": True,
+     "does": "one record with its relations and bindings"},
+    {"method": "POST", "route": "/api/mira/propose", "who": "agents, people", "live": False,
+     "does": "validate a batch, write it as candidates, log a transaction"},
+    {"method": "POST", "route": "/api/mira/promote", "who": "people only", "live": False,
+     "does": "candidate → accepted or rejected"},
+    {"method": "POST", "route": "/api/mira/pin", "who": "people, importer", "live": False,
+     "does": "re-mirror a source graph or board at its current state"},
+    {"method": "POST", "route": "/api/mira/push", "who": "people only", "live": False,
+     "does": "write promoted candidates back to the source graph"},
+]
+
+
+def empty(view: str) -> dict:
+    """Payload for a workspace that has no ``mira/`` store."""
+    return {"view": view, "available": False,
+            "hint": "No MIRA store in this workspace. Build one with "
+                    "scripts/seed_knowledge_demo.py (see the knowledge-layer design doc)."}
+
+
+# -- shared helpers -----------------------------------------------------------
+
+def _text(rec: dict) -> str:
+    """Long text of a record: its description Item's content, or its own content."""
+    d = rec.get("description")
+    if isinstance(d, dict):
+        return str(d.get("content") or "")
+    if isinstance(d, str):
+        return d
+    return str(rec.get("content") or "")
+
+
+def _ref(store: Store, node_id: Optional[str]) -> Optional[dict]:
+    """A compact reference to a node: enough to label it and open the drawer."""
+    if not node_id:
+        return None
+    rec = store.nodes.get(node_id)
+    if rec is None:
+        return {"id": node_id, "title": node_id, "class": None, "missing": True,
+                "url": store.url(node_id)}
+    out = {"id": node_id, "title": store.title(node_id), "class": store.mira_class(rec),
+           "candidate": store.is_candidate(rec)}
+    if out["class"] == "Claim" and not _is_decision(rec):
+        out["tier"] = ms.support_tier(store, node_id)["tier"]
+    return out
+
+
+def _is_decision(rec: dict) -> bool:
+    return any(t in ("spec:DecidedChoice", "spec:OpenChoice", "spec:QuestionForAuthors")
+               for t in types_of(rec))
+
+
+def _model_card(store: Store) -> Optional[dict]:
+    for rec in store.nodes.values():
+        if "spec:ModelCard" in types_of(rec):
+            return rec
+    return None
+
+
+def _writer(store: Store, rec: dict) -> str:
+    return store.title(str(rec.get("creator"))) if rec.get("creator") else "unknown"
+
+
+def _input_index(store: Store, bindings: dict) -> dict[str, list[str]]:
+    """node id → names of the model inputs grounded in it."""
+    out: dict[str, list[str]] = {}
+    card = _model_card(store) or {}
+    for item in as_list(card.get("spec:input")):
+        for nid in as_list(item.get("spec:groundedIn")):
+            out.setdefault(nid, []).append(str(item.get("schema:name")))
+    return out
+
+
+def _canvas_index(root: Path) -> dict[str, list[str]]:
+    """node id → names of the board pages it sits on."""
+    out: dict[str, list[str]] = {}
+    for path in sorted((root / "canvas").glob("*.json")) if (root / "canvas").is_dir() else []:
+        board = ms.read_json(path, {})
+        for key, uid_key in (("nodes", "uid"), ("blocks", "blockUid")):
+            for shape in board.get(key, []):
+                uid = shape.get(uid_key)
+                if uid:
+                    out.setdefault(f"roam:{uid}", []).append(shape.get("page") or "")
+    return out
+
+
+def _pin(root: Path) -> dict:
+    pins = ms.read_json(root / "pins.json", {})
+    return pins if isinstance(pins, dict) else {}
+
+
+# -- Graph page ----------------------------------------------------------------
+
+def graph_view(store: Store) -> dict:
+    bindings = ms.read_bindings(store.root)
+    grounded = _input_index(store, bindings)
+    on_canvas = _canvas_index(store.root)
+
+    claims, evidence, questions, backlog, queue = [], [], [], [], []
+    for nid, rec in store.nodes.items():
+        cls = store.mira_class(rec)
+        if cls is None or ms._is_relation(rec):
+            continue
+        base = {
+            "id": nid, "title": store.title(nid),
+            "platform": (store.platform_type(rec) or {}).get("label"),
+            "candidate": store.is_candidate(rec),
+            "graph": store.graph_of[nid],
+            "canvas_pages": sorted(set(on_canvas.get(nid, []))),
+            "status": rec.get("attr_Status"),
+        }
+        if cls == "Claim" and not _is_decision(rec):
+            t = ms.support_tier(store, nid)
+            claims.append({**base, "tier": t["tier"], "n_supports": len(t["supports"]),
+                           "n_opposes": len(t["opposes"]), "n_sources": len(t["sources"]),
+                           "inputs": grounded.get(nid, [])})
+        elif cls == "Evidence":
+            row = {**base,
+                   "source": _ref(store, rec.get("sourceDocument")),
+                   "bears_on": [{"kind": r.kind, "node": _ref(store, r.destination)}
+                                for r in store.rel_out(nid)]}
+            if store.graph_of[nid] == "local":
+                queue.append({**row,
+                              "study": _ref(store, rec.get("observationOriginActivity")),
+                              "run": rec.get("wb:run"), "chart": rec.get("wb:chart"),
+                              "workbench_study": rec.get("wb:study"),
+                              "candidate_status": rec.get("wb:candidateStatus"),
+                              "writer": _writer(store, rec), "created": rec.get("created"),
+                              "text": _text(rec), "demo": bool(rec.get("wb:demo")),
+                              "pushed_as": rec.get("wb:pushedAs")})
+            else:
+                evidence.append(row)
+        elif cls == "Question" and not _is_decision(rec):
+            questions.append({**base, "informed_by": len(store.rel_in(nid))})
+        elif cls == "Request":
+            blocks = [str(i.get("schema:name"))
+                      for i in as_list((_model_card(store) or {}).get("spec:input"))
+                      if nid in as_list(i.get("spec:pendingRequest"))]
+            backlog.append({**base, "target": _ref(store, rec.get("request_target")),
+                            "blocks": blocks, "issue_type": rec.get("attr_Issue_type")})
+
+    tier_rank = {t: i for i, t in enumerate(("contested", "untested", "weak", "mixed", "solid"))}
+    claims.sort(key=lambda c: (tier_rank[c["tier"]], -len(c["inputs"]), c["title"]))
+    backlog.sort(key=lambda r: (-len(r["blocks"]), r["target"] is None, r["title"]))
+    queue.sort(key=lambda q: q.get("created") or "", reverse=True)
+    return {
+        "view": "graph", "available": True, "pin": _pin(store.root),
+        "health": ms.tier_distribution(c["tier"] for c in claims),
+        "claims": claims, "evidence": evidence, "questions": questions,
+        "backlog": backlog, "queue": queue,
+        "counts": {"relations": len(store.relations),
+                   "sources": len(store.by_class("SourceDocument"))},
+    }
+
+
+# -- Spec page -----------------------------------------------------------------
+
+def _choice(store: Store, nid: str) -> dict:
+    rec = store.nodes.get(nid) or {}
+    return {"id": nid, "title": store.title(nid), "number": rec.get("spec:registerNumber"),
+            "open": "spec:OpenChoice" in types_of(rec)}
+
+
+def _input_status(item: dict) -> str:
+    if as_list(item.get("spec:pendingRequest")):
+        return "waiting"
+    if as_list(item.get("spec:openChoice")):
+        return "open"
+    return "grounded" if as_list(item.get("spec:groundedIn")) else "ungrounded"
+
+
+def spec_view(store: Store, study_slugs: Optional[set[str]] = None) -> dict:
+    card = _model_card(store)
+    if card is None:
+        return {**empty("spec"), "hint": "The store holds no spec:ModelCard record."}
+    bindings = ms.read_bindings(store.root)
+    b_inputs = bindings.get("inputs") or {}
+    b_readouts = bindings.get("readouts") or {}
+    study_slugs = study_slugs or set()
+
+    inputs = []
+    for item in as_list(card.get("spec:input")):
+        name = str(item.get("schema:name"))
+        b = b_inputs.get(name) or {}
+        grounding = []
+        for nid in as_list(item.get("spec:groundedIn")):
+            ref = _ref(store, nid) or {}
+            rec = store.nodes.get(nid) or {}
+            evidence_ids = ([nid] if ref.get("class") == "Evidence"
+                            else ms.support_tier(store, nid)["supports"])
+            ref["provenance"] = [{
+                "evidence": _ref(store, eid),
+                "source": _ref(store, (store.nodes.get(eid) or {}).get("sourceDocument")),
+                # No page or quote is pinned anywhere yet; lint L5 reports that.
+                "page": (store.nodes.get(eid) or {}).get("wb:page"),
+                "quote": (store.nodes.get(eid) or {}).get("wb:quote"),
+            } for eid in evidence_ids]
+            ref["status"] = rec.get("attr_Status")
+            grounding.append(ref)
+        inputs.append({
+            "name": name, "value": item.get("schema:value"), "unit": item.get("schema:unitText"),
+            "description": item.get("schema:description"),
+            "role": b.get("role"), "role_basis": b.get("role_basis"),
+            "status": _input_status(item),
+            "grounded_in": grounding,
+            "open_choices": [_choice(store, c) for c in as_list(item.get("spec:openChoice"))],
+            "pending_requests": [_ref(store, r) for r in as_list(item.get("spec:pendingRequest"))],
+            "derived_from": item.get("wasDerivedFrom"),
+            "binding": ({"study": b.get("study"), "field": b.get("field"),
+                         "state": "bound" if b.get("study") in study_slugs else "proposed"}
+                        if b.get("study") else None),
+        })
+
+    readouts = []
+    for item in as_list(card.get("spec:readout")):
+        name = str(item.get("schema:name"))
+        role_text = str(item.get("spec:role") or "")
+        role = (b_readouts.get(name) or {}).get("role") or (
+            "calibration" if role_text.lower().startswith("calibration") else "validation")
+        choices = [_choice(store, c) for c in as_list(item.get("spec:openChoice"))]
+        readouts.append({
+            "name": name, "measures": item.get("spec:measures"),
+            "description": item.get("schema:description"),
+            "role": role, "role_note": role_text or None,
+            "comparators": [{"description": c.get("schema:description"),
+                             "evidence": _ref(store, c.get("spec:evidence")),
+                             "source": _ref(store, c.get("spec:sourceDocument"))}
+                            for c in as_list(item.get("spec:comparator"))],
+            "open_choices": choices,
+            "provisional": any(c["open"] for c in choices),
+            "derived_from": item.get("wasDerivedFrom"),
+        })
+
+    def dependents(nid: str) -> list[dict]:
+        out = [{"kind": "input", "name": i["name"]} for i in inputs
+               if any(c["id"] == nid for c in i["open_choices"])]
+        out += [{"kind": "readout", "name": r["name"]} for r in readouts
+                if any(c["id"] == nid for c in r["open_choices"])]
+        return out
+
+    decided, open_choices, author_questions = [], [], []
+    for nid, rec in store.nodes.items():
+        ts = types_of(rec)
+        row = {"id": nid, "title": store.title(nid), "number": rec.get("spec:registerNumber"),
+               "text": _text(rec), "dependents": dependents(nid)}
+        if "spec:DecidedChoice" in ts:
+            decided.append({**row, "decided_on": rec.get("spec:decidedOn"),
+                            "decided_by": store.title(rec["spec:decidedBy"])
+                            if rec.get("spec:decidedBy") else None})
+        elif "spec:OpenChoice" in ts:
+            open_choices.append({**row, "settled_by": rec.get("spec:settledBy"),
+                                 "recommendation": rec.get("spec:recommendation")})
+        elif "spec:QuestionForAuthors" in ts:
+            author_questions.append({"id": nid, "title": store.title(nid)})
+    decided.sort(key=lambda d: (d["decided_on"] or "", d["title"]), reverse=True)
+    open_choices.sort(key=lambda d: d["number"] or 99)
+
+    requests = []
+    for rec in store.by_class("Request"):
+        nid = rec["@id"]
+        requests.append({
+            "id": nid, "title": store.title(nid),
+            "platform": (store.platform_type(rec) or {}).get("label"),
+            "candidate": store.is_candidate(rec),
+            "target": _ref(store, rec.get("request_target")),
+            "blocks": [i["name"] for i in inputs
+                       if any((r or {}).get("id") == nid for r in i["pending_requests"])],
+            "issue_type": rec.get("attr_Issue_type"),
+        })
+    requests.sort(key=lambda r: (-len(r["blocks"]), r["target"] is None, r["title"]))
+
+    b_stages = bindings.get("stages") or {}
+    stages = []
+    for nid, rec in store.nodes.items():
+        if "spec:Stage" not in types_of(rec):
+            continue
+        n = rec.get("spec:stageNumber")
+        bound = []
+        for s in as_list(b_stages.get(n) or b_stages.get(str(n))):
+            entry = dict(s)
+            if entry.get("study"):
+                entry["exists"] = entry["study"] in study_slugs
+            if entry.get("mira"):
+                entry["record"] = _ref(store, entry["mira"])
+            bound.append(entry)
+        stages.append({"id": nid, "number": n, "text": _text(rec), "bound": bound})
+    stages.sort(key=lambda s: s["number"] or 99)
+
+    view = {
+        "view": "spec", "available": True, "pin": _pin(store.root),
+        "title": store.title(card["@id"]),
+        "document": next(({"id": i, "title": store.title(i)} for i, r in store.nodes.items()
+                          if "schema:CreativeWork" in types_of(r)), None),
+        "protocol": _ref(store, card.get("spec:forProtocol")),
+        "mode": bindings.get("mode") or "draft",
+        "inputs": inputs, "readouts": readouts,
+        "decided": decided, "open": open_choices, "author_questions": author_questions,
+        "requests": requests, "stages": stages,
+        "engines": bindings.get("engines") or [],
+    }
+    view["lint"] = lint(view, study_tests=bindings.get("study_tests") or [])
+    return view
+
+
+def lint(view: dict, study_tests: Optional[list[dict]] = None) -> list[dict]:
+    """Spec lint (design §5.2). Each finding: rule, severity, subject, message.
+
+    ``study_tests`` is the list of behaviour tests bound studies declare, each
+    ``{readout, classification}``; L1 checks them against readout roles.
+    """
+    out: list[dict] = []
+
+    def add(rule: str, severity: str, subject: str, message: str) -> None:
+        out.append({"rule": rule, "severity": severity, "subject": subject, "message": message})
+
+    calibration = {r["name"] for r in view["readouts"] if r["role"] == "calibration"}
+    for t in study_tests or []:
+        if t.get("readout") in calibration and t.get("classification") != "calibration":
+            add("L1", "error", t["readout"],
+                f"calibrates the model, but `{t.get('name')}` in study {t.get('study')} uses it "
+                f"as a {t.get('classification')} test")
+    input_names = {i["name"].lower() for i in view["inputs"]}
+    for r in view["readouts"]:
+        if r["name"].lower() in input_names:
+            add("L2", "error", r["name"], "declared as a readout and also set as an input")
+        if r["provisional"]:
+            nums = ", ".join(str(c["number"]) for c in r["open_choices"] if c["open"])
+            add("L6", "warning", r["name"], f"provisional: depends on open choice {nums}")
+    for i in view["inputs"]:
+        if i["status"] == "waiting" and not i["pending_requests"]:
+            add("L3", "error", i["name"], "waiting on data, but names no request")
+        if not i["grounded_in"] and not i["open_choices"]:
+            add("L4", "error", i["name"], "no grounding claim and no open choice explaining why")
+        if not i["role"]:
+            add("L4", "error", i["name"], "no role (input, calibrated or swept)")
+        missing = sum(1 for g in i["grounded_in"] for p in g["provenance"]
+                      if not (p["page"] and p["quote"]))
+        if missing:
+            add("L5", "strict", i["name"],
+                f"{missing} grounding source{'s' if missing != 1 else ''} without a pinned page and quote")
+        for g in i["grounded_in"]:
+            if g.get("missing"):
+                add("L9", "warning", i["name"],
+                    f"grounded in `{g['id']}`, which is outside the pinned store")
+            if g.get("tier") in ("weak", "untested", "contested"):
+                add("L7", "warning", i["name"], f"rests on a {g['tier']} claim: {g['title'][:90]}")
+        if any(c["open"] for c in i["open_choices"]):
+            nums = ", ".join(str(c["number"]) for c in i["open_choices"] if c["open"])
+            add("L6", "warning", i["name"], f"provisional: depends on open choice {nums}")
+    for s in view["stages"]:
+        if not any(b.get("study") and b.get("exists") and b.get("kind") != "analog"
+                   for b in s["bound"]):
+            partial = [b.get("kind") for b in s["bound"] if b.get("exists") or b.get("mira")]
+            add("L8", "warning", f"Stage {s['number']}",
+                ("bound only to " + " and ".join(f"an {k} run" if k == "external" else f"an {k}"
+                                                  for k in partial) + "; no workbench study yet")
+                if partial else "no study implements this stage yet")
+    return out
+
+
+# -- Canvas page -----------------------------------------------------------------
+
+def canvas_view(store: Store, board: Optional[str] = None) -> dict:
+    cdir = store.root / "canvas"
+    files = sorted(cdir.glob("*.json")) if cdir.is_dir() else []
+    if not files:
+        return {**empty("canvas"), "hint": "No board pinned under mira/canvas/."}
+    path = next((p for p in files if p.stem == board), files[0])
+    data = ms.read_json(path, {})
+    grounded = _input_index(store, ms.read_bindings(store.root))
+    card = _model_card(store) or {}
+    values = {str(i.get("schema:name")): i.get("schema:value") for i in as_list(card.get("spec:input"))}
+    blockers = {nid: True for i in as_list(card.get("spec:input"))
+                for nid in as_list(i.get("spec:pendingRequest"))}
+
+    def join(uid: Optional[str]) -> dict:
+        nid = f"roam:{uid}" if uid else None
+        rec = store.nodes.get(nid) if nid else None
+        if rec is None:
+            return {"id": nid, "in_store": False}
+        cls = store.mira_class(rec)
+        out = {"id": nid, "in_store": True, "class": cls, "candidate": store.is_candidate(rec),
+               "decision": _is_decision(rec)}
+        if cls == "Claim" and not _is_decision(rec):
+            out["tier"] = ms.support_tier(store, nid)["tier"]
+        names = grounded.get(nid, [])
+        if names:
+            out["inputs"] = [{"name": n, "value": values.get(n)} for n in names]
+        if cls == "Request":
+            out["blocks_input"] = bool(blockers.get(nid))
+        return out
+
+    shapes = []
+    for n in data.get("nodes", []):
+        shapes.append({"kind": "node", "shape": n["shapeId"], "page": n.get("page"),
+                       "x": n["x"], "y": n["y"], "w": n.get("w", 400), "h": n.get("h", 120),
+                       "text": n.get("title"), "type": n.get("nodeTypeText"), **join(n.get("uid"))})
+    for b in data.get("blocks", []):
+        shapes.append({"kind": "block", "shape": b["shapeId"], "page": b.get("page"),
+                       "x": b["x"], "y": b["y"], "w": b.get("w", 400), "h": b.get("h", 180),
+                       "text": b.get("text"), **join(b.get("blockUid"))})
+    for g in data.get("geos", []):
+        if (g.get("text") or "").strip():
+            shapes.append({"kind": "note", "shape": g["shapeId"], "page": g.get("page"),
+                           "x": g["x"], "y": g["y"], "w": g.get("w", 400), "h": g.get("h", 120),
+                           "text": g.get("text")})
+    for t in data.get("texts", []):
+        shapes.append({"kind": "label", "shape": t["shapeId"], "page": t.get("page"),
+                       "x": t["x"], "y": t["y"], "text": t.get("text")})
+    for i in data.get("images", []):
+        shapes.append({"kind": "image", "shape": i["shapeId"], "page": i.get("page"),
+                       "x": i["x"], "y": i["y"], "w": i["w"], "h": i["h"], "text": i.get("name")})
+    for s in data.get("subpages", []):
+        shapes.append({"kind": "portal", "shape": s["shapeId"], "page": s.get("page"),
+                       "x": s["x"], "y": s["y"], "w": s.get("w", 380), "h": s.get("h", 260),
+                       "text": s.get("title"), "target": s.get("targetPageName")})
+
+    by_id = {p["id"]: p for p in data.get("pages", [])}
+    pages = []
+    for p in data.get("pages", []):
+        trail, cur = [], p
+        while cur:
+            trail.insert(0, cur["name"])
+            cur = by_id.get(cur.get("parentPageId"))
+        mine = [s for s in shapes if s.get("page") == p["name"]]
+        pages.append({"name": p["name"], "trail": trail,
+                      "parent": (by_id.get(p.get("parentPageId")) or {}).get("name"),
+                      "n_shapes": len(mine),
+                      "n_graph": sum(1 for s in mine if s.get("in_store")),
+                      "backdrop": (data.get("backdrops") or {}).get(p["name"])})
+    return {
+        "view": "canvas", "available": True, "pin": _pin(store.root),
+        "board": {"id": path.stem, "title": data.get("title"), "uid": data.get("pageUid")},
+        "boards": [p.stem for p in files],
+        "pages": pages, "shapes": shapes,
+        "relations": [{"kind": str(r.get("label") or "").lower(), "from": r.get("fromShapeId"),
+                       "to": r.get("toShapeId")} for r in data.get("relations", [])],
+    }
+
+
+# -- MIRA store page ---------------------------------------------------------------
+
+def _record_kind(store: Store, rec: dict) -> str:
+    if ms._is_relation(rec):
+        return "relation"
+    cls = store.mira_class(rec)
+    if cls:
+        return cls
+    ts = types_of(rec)
+    for t, label in (("Item", "outline item"), ("NodeSchema", "node type"),
+                     ("RelationDef", "relation type"), ("UserAccount", "account"),
+                     ("Agent", "agent"), ("rdf:Property", "vocabulary term"),
+                     ("rdfs:Class", "vocabulary term")):
+        if t in ts:
+            return label
+    return "other"
+
+
+def store_view(store: Store) -> dict:
+    by_class: dict[str, int] = {}
+    written: dict[str, int] = {}
+    for rec in store.nodes.values():
+        key = _record_kind(store, rec)
+        by_class[key] = by_class.get(key, 0) + 1
+        if rec.get("creator"):
+            written[str(rec["creator"])] = written.get(str(rec["creator"]), 0) + 1
+    agents = {a.get("account"): a for a in store.nodes.values() if "Agent" in types_of(a)}
+    accounts = []
+    for nid, rec in store.nodes.items():
+        if "UserAccount" not in types_of(rec):
+            continue
+        agent = agents.get(nid) or {}
+        name = str(agent.get("name") or rec.get("accountName") or nid)
+        kind = agent.get("wb:kind") or (
+            "system" if not agent else "agent" if name.lower().startswith("ai agent") else "person")
+        accounts.append({"id": nid, "account": rec.get("accountName"), "name": name, "kind": kind,
+                         "skill": agent.get("wb:skill"), "scope": agent.get("wb:scope"),
+                         "records": written.get(nid, 0), "graph": store.graph_of[nid],
+                         "demo": bool(agent.get("wb:demo"))})
+    accounts.sort(key=lambda a: -a["records"])
+    return {
+        "view": "store", "available": True, "pin": _pin(store.root),
+        "root": str(store.root.name) + "/",
+        "totals": {"records": len(store.nodes), "relations": len(store.relations)},
+        "by_class": dict(sorted(by_class.items(), key=lambda kv: -kv[1])),
+        "graphs": [{"name": n, "records": c, "writable": n == "local"}
+                   for n, c in store.graphs.items()],
+        "accounts": accounts,
+        "validation": ms.read_json(store.root / "validation.json", None),
+        "tx": sorted(ms.read_jsonl(store.root / "tx.jsonl"),
+                     key=lambda t: t.get("ts") or "", reverse=True),
+        "api": API_SURFACE,
+    }
+
+
+def nodes_view(store: Store, cls: Optional[str] = None, q: Optional[str] = None,
+               graph: Optional[str] = None, limit: int = 300) -> dict:
+    ql = (q or "").strip().lower()
+    rows = []
+    for nid, rec in store.nodes.items():
+        is_rel = ms._is_relation(rec)
+        c = _record_kind(store, rec)
+        if cls and c != cls:
+            continue
+        if graph and store.graph_of[nid] != graph:
+            continue
+        title = store.title(nid)
+        if ql and ql not in title.lower() and ql not in nid.lower():
+            continue
+        rows.append({"id": nid, "title": title, "class": c, "graph": store.graph_of[nid],
+                     "candidate": (not is_rel) and store.is_candidate(rec)})
+    return {"total": len(rows), "nodes": rows[:limit]}
+
+
+def node_view(store: Store, node_id: str) -> Optional[dict]:
+    rec = store.nodes.get(node_id)
+    if rec is None:
+        return None
+    cls = store.mira_class(rec)
+    out: dict[str, Any] = {
+        "id": node_id, "title": store.title(node_id), "class": cls,
+        "platform": (store.platform_type(rec) or {}).get("label"),
+        "candidate": store.is_candidate(rec), "decision": _is_decision(rec),
+        "graph": store.graph_of[node_id], "url": store.url(node_id),
+        "text": _text(rec), "status": rec.get("attr_Status"),
+        "created": rec.get("created"), "modified": rec.get("modified"),
+        "writer": _writer(store, rec),
+        "source": _ref(store, rec.get("sourceDocument")),
+        "target": _ref(store, rec.get("request_target")),
+        "relations_in": [{"kind": r.kind, "stated_by": r.stated_by, "node": _ref(store, r.source)}
+                         for r in store.rel_in(node_id)],
+        "relations_out": [{"kind": r.kind, "stated_by": r.stated_by,
+                           "node": _ref(store, r.destination)} for r in store.rel_out(node_id)],
+        "inputs": _input_index(store, {}).get(node_id, []),
+        "canvas_pages": sorted(set(_canvas_index(store.root).get(node_id, []))),
+        "raw": rec,
+    }
+    if cls == "Claim" and not out["decision"]:
+        out["tier"] = ms.support_tier(store, node_id)
+    if cls == "Evidence":
+        out["cited_by"] = [r["name"] for r in as_list((_model_card(store) or {}).get("spec:readout"))
+                           if any(c.get("spec:evidence") == node_id
+                                  for c in as_list(r.get("spec:comparator")))]
+    return out
+
+
+# -- route entry points -----------------------------------------------------------
+
+def study_slugs(ws: Path) -> set[str]:
+    """Slugs of the studies that exist in the workspace."""
+    try:
+        from vivarium_workbench.lib.workspace_paths import WorkspacePaths
+        return {p.name for p in WorkspacePaths.load(Path(ws)).iter_study_dirs()}
+    except Exception:  # noqa: BLE001 — a mockup view must not 500 on an odd workspace
+        return set()
+
+
+def build(ws: Path, view: str, **kw: Any) -> dict:
+    """Build one page's payload for workspace *ws*; an ``available: False`` stub
+    when the workspace has no store."""
+    store = ms.load_store(Path(ws))
+    if store is None:
+        return empty(view)
+    if view == "graph":
+        return graph_view(store)
+    if view == "spec":
+        return spec_view(store, study_slugs(ws))
+    if view == "canvas":
+        return canvas_view(store, kw.get("board"))
+    if view == "store":
+        return store_view(store)
+    if view == "nodes":
+        return {"available": True, **nodes_view(store, kw.get("cls"), kw.get("q"), kw.get("graph"))}
+    if view == "node":
+        node = node_view(store, str(kw.get("node_id")))
+        return {"available": True, "node": node}
+    raise ValueError(view)

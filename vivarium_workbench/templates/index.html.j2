@@ -3,6 +3,7 @@
 <meta charset="UTF-8"><title>{% if dashboard_name %}{{ dashboard_name }} dashboard{% else %}{{ workspace_name }}{% endif %}{% if active_investigation_name %}:{{ active_investigation_name }}{% endif %}</title>
 <link rel="stylesheet" href="assets/style.css{% if asset_version %}?v={{ asset_version }}{% endif %}">
 <link rel="stylesheet" href="assets/snapshot-readonly.css">
+<link rel="stylesheet" href="assets/knowledge.css{% if asset_version %}?v={{ asset_version }}{% endif %}">
 <!-- Apply the saved light/dark theme before first paint (no flash of light). -->
 <script>(function(){try{var t=localStorage.getItem('viv.theme');if(t==='dark'||t==='light')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
 <!-- item 41: when this tab was spawned via ?workspace=/?build= (workspace-picker.js's
@@ -952,6 +953,51 @@ a.viv-bs-commit:hover { text-decoration: underline; }
            #viv-workspace-switcher). Hash route #github kept for back-compat. -->
     </nav>
 
+
+    <!-- Knowledge layer (MOCKUP): discourse graph, model specification, canvas and
+         the shared MIRA store. Views over the workspace's mira/ directory; see
+         docs/superpowers/specs/2026-10-02-knowledge-layer-design.md. Hidden in the
+         read-only snapshot (the pages need the live /api/knowledge/* routes). -->
+    <nav class="viv-rail-section" id="viv-rail-knowledge" role="tablist">
+      <div class="viv-rail-section-label kn-rail-label">Knowledge <span class="kn-rail-tag">mockup</span></div>
+      <!-- Graph: three nodes joined by two typed edges. -->
+      <a href="#kn-graph" class="viv-rail-link menu-link" data-page="kn-graph">
+        <span class="viv-rail-link-icon">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="viv-rail-link-svg">
+            <circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="9" r="2.5"/><circle cx="9" cy="18" r="2.5"/><path d="M8.3 7 L15.6 8.4"/><path d="M16.4 11 L10.6 16.2"/>
+          </svg>
+        </span>
+        <span class="viv-rail-link-label">Graph</span>
+      </a>
+      <!-- Spec: a checklist — commitments that can be checked. -->
+      <a href="#kn-spec" class="viv-rail-link menu-link" data-page="kn-spec">
+        <span class="viv-rail-link-icon">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="viv-rail-link-svg">
+            <rect x="4" y="3.5" width="16" height="17" rx="1.5"/><path d="M7.5 9 l1.5 1.5 l2.5 -3"/><path d="M14 9 H17"/><path d="M7.5 15 l1.5 1.5 l2.5 -3"/><path d="M14 15 H17"/>
+          </svg>
+        </span>
+        <span class="viv-rail-link-label">Spec</span>
+      </a>
+      <!-- Canvas: a board with a shape and a pinned node. -->
+      <a href="#kn-canvas" class="viv-rail-link menu-link" data-page="kn-canvas">
+        <span class="viv-rail-link-icon">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="viv-rail-link-svg">
+            <rect x="3" y="4" width="18" height="16" rx="1.5"/><rect x="6" y="7.5" width="6" height="4"/><circle cx="16.5" cy="15" r="2"/><path d="M12 10.5 L15 13.6"/>
+          </svg>
+        </span>
+        <span class="viv-rail-link-label">Canvas</span>
+      </a>
+      <!-- MIRA store: a triple — two records joined through a hub. -->
+      <a href="#kn-store" class="viv-rail-link menu-link" data-page="kn-store">
+        <span class="viv-rail-link-icon">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="viv-rail-link-svg">
+            <circle cx="12" cy="12" r="2.6"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="20" r="1.8"/><path d="M6.6 7.4 L10 10.3"/><path d="M17.4 7.4 L14 10.3"/><path d="M12 14.6 V18.2"/>
+          </svg>
+        </span>
+        <span class="viv-rail-link-label">MIRA store</span>
+      </a>
+    </nav>
+
     <!-- Studies of the active investigation, dependency-ordered. -->
     <div class="viv-rail-section" id="viv-rail-studies-section">
       <!-- Sticky header: the search field (hidden until the header magnifier is
@@ -1030,6 +1076,12 @@ a.viv-bs-commit:hover { text-decoration: underline; }
   </div>
 
 </section>
+
+<!-- ===== PAGES: KNOWLEDGE LAYER (MOCKUP) — rendered by assets/knowledge.js ===== -->
+<section id="page-kn-graph" class="page kn" data-page="kn-graph"><div id="kn-graph-root"></div></section>
+<section id="page-kn-spec" class="page kn" data-page="kn-spec"><div id="kn-spec-root"></div></section>
+<section id="page-kn-canvas" class="page kn" data-page="kn-canvas"><div id="kn-canvas-root"></div></section>
+<section id="page-kn-store" class="page kn" data-page="kn-store"><div id="kn-store-root"></div></section>
 
 <!-- ===== PAGE: ABOUT (opened from the Vivarium brand logo) ===== -->
 <section id="page-about" class="page" data-page="about">
@@ -2440,6 +2492,7 @@ Nothing on <code id="pr-base-display-2">main</code> changes until someone presse
 <script src="assets/process-code.js{% if asset_version %}?v={{ asset_version }}{% endif %}" onerror="/* process-code panel unavailable */"></script>
 <script src="assets/perfetto-open.js{% if asset_version %}?v={{ asset_version }}{% endif %}" onerror="/* trace action unavailable */"></script>
 <script src="assets/sim-table.js{% if asset_version %}?v={{ asset_version }}{% endif %}"></script>
+<script src="assets/knowledge.js{% if asset_version %}?v={{ asset_version }}{% endif %}" onerror="/* knowledge mockup unavailable */"></script>
 <!-- composite-card.js: the shared composite-card renderer (extracted from
      walkthrough.js, study-spine-reorg Task 6) — MUST load before
      walkthrough.js, which now calls these functions as globals rather than
