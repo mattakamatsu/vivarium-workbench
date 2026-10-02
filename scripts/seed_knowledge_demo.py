@@ -24,6 +24,12 @@ usage:
   seed_knowledge_demo.py --workspace WS --spec-jsonld FILE --demo-dir DIR
                          [--mira-schema DIR] [--source NAME]
                          [--backdrop "PAGE NAME=workspace/relative/file.svg"]...
+                         [--tldraw FILE.tldraw]
+
+``--tldraw`` fills the board from an offline tldraw file: pages the pinned board
+leaves empty, or does not have, come from the file (lib/tldraw_board.py). Its
+embedded images are written under assets/, and its node boxes become the graph
+``graph/imported/board-<name>.jsonld``.
 """
 from __future__ import annotations
 
@@ -37,7 +43,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from vivarium_workbench.lib import mira_store, mira_validate  # noqa: E402
+from vivarium_workbench.lib import mira_store, mira_validate, tldraw_board  # noqa: E402
+
+EXT = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/svg+xml": "svg"}
 
 
 def _sha(path: Path) -> str:
@@ -61,6 +69,7 @@ def main() -> int:
     ap.add_argument("--mira-schema", type=Path)
     ap.add_argument("--source", default="aics-lumenoids")
     ap.add_argument("--backdrop", action="append", default=[])
+    ap.add_argument("--tldraw", type=Path)
     a = ap.parse_args()
 
     ws = a.workspace.expanduser().resolve()
@@ -99,17 +108,51 @@ def main() -> int:
     if (demo / "grounding.jsonld").is_file():
         shutil.copyfile(demo / "grounding.jsonld",
                         root / "graph" / "imported" / f"{a.source}-grounding.jsonld")
-    if (demo / "remote-figures.json").is_file():
-        shutil.copyfile(demo / "remote-figures.json", root / "assets" / "remote.json")
-    # Figures are crops of published papers and their remote URLs carry tokens:
-    # neither belongs in the workspace's git history.
-    (root / "assets" / ".gitignore").write_text("remote.json\nfigures/\n")
+    remote: dict = {}
+    for src in sorted(demo.glob("remote-*.json")):       # figure id or shape id → URL
+        remote.update(json.loads(src.read_text()))
+    (root / "assets" / "remote.json").write_text(json.dumps(remote, indent=1))
+    # Figures are crops of published papers, board images are working sketches,
+    # and remote URLs carry tokens: none of it belongs in the workspace's git history.
+    (root / "assets" / ".gitignore").write_text("remote.json\nfigures/\nboards/\n")
 
     # 4. boards
     boards = []
     backdrops = dict(b.split("=", 1) for b in a.backdrop)
     for src in sorted(demo.glob("canvas-*.json")):
         board = json.loads(src.read_text())
+        board["format"] = "roam-canvas"       # what canvas_read calls "snapshot"
+        name = src.stem.removeprefix("canvas-")
+        if a.tldraw:
+            offline, assets = tldraw_board.read_board(a.tldraw.expanduser())
+            board = tldraw_board.merge_boards(board, offline)
+            offline_pages = {p["name"] for p in board["pages"] if p.get("origin") == "tldraw-offline"}
+            # embedded images → files; an image named after a figure asset is a paper figure
+            figure_of: dict[str, str] = {}
+            (root / "assets" / "figures").mkdir(exist_ok=True)
+            (root / "assets" / "boards" / name).mkdir(parents=True, exist_ok=True)
+            written: dict[str, str] = {}
+            for img in board["images"]:
+                asset = assets.get(img.get("asset"))
+                if asset is None or img.get("page") not in offline_pages:
+                    continue
+                aid = str(img["asset"]).split(":", 1)[-1]
+                ext = EXT.get(asset["mime"], "bin")
+                if aid.startswith("fig-"):
+                    dest = root / "assets" / "figures" / f"board-{aid[4:]}.{ext}"
+                    figure_of[img["shapeId"]] = f"wb:fig/board-{aid[4:]}"
+                else:
+                    dest = root / "assets" / "boards" / name / f"{aid.lstrip('-')}.{ext}"
+                if aid not in written:
+                    dest.write_bytes(asset["data"])
+                    written[aid] = str(dest.relative_to(ws))
+                img["src"] = written[aid]
+            prefix = next((c["roam"] for c in doc["@context"] if isinstance(c, dict) and "roam" in c), "")
+            bgraph = tldraw_board.board_graph(board, name, prefix, figure_of, pages=offline_pages)
+            (root / "graph" / "imported" / f"board-{name}.jsonld").write_text(
+                json.dumps(bgraph, ensure_ascii=False, indent=1))
+            print(f"board {name}: {len(offline_pages)} pages from {a.tldraw.name}, "
+                  f"{len(written)} images, {len(bgraph['@graph'])} board records")
         board["backdrops"] = {}
         for page, rel in backdrops.items():
             svg = ws / rel
@@ -117,10 +160,11 @@ def main() -> int:
                 board["backdrops"][page] = {"path": rel, **_viewbox(svg)}
             else:
                 print(f"WARN backdrop skipped: {page!r} -> {rel}")
-        name = src.stem.removeprefix("canvas-")
         (root / "canvas" / f"{name}.json").write_text(json.dumps(board, ensure_ascii=False))
         boards.append({"board": name, "title": board.get("title"), "uid": board.get("pageUid"),
-                       "pages": len(board.get("pages", [])), "sha256": _sha(src)})
+                       "pages": len(board.get("pages", [])), "sha256": _sha(src),
+                       "offline": ({"file": a.tldraw.name, "sha256": _sha(a.tldraw.expanduser())}
+                                   if a.tldraw else None)})
 
     # 5. MIRA context + shapes, and a validation run
     report: dict = {"ran": False, "reason": "no --mira-schema given"}

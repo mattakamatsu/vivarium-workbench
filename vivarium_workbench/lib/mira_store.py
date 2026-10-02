@@ -209,6 +209,8 @@ def _relation_kind(rec: dict, nodes: dict[str, dict]) -> str:
 def _stated_by(rec: dict, graph: str) -> str:
     if graph == "local" or graph.startswith("spaces/"):
         return "workbench"
+    if graph.startswith("imported/board-"):
+        return "board"
     if any("ByStructure" in t for t in types_of(rec)):
         return "structure"
     return "graph"
@@ -287,7 +289,8 @@ def support_tier(store: Store, claim_id: str) -> dict:
     opposes = [r for r in store.rel_in(claim_id) if r.kind == "opposes"]
     sources = set()
     for r in supports:
-        src = (store.nodes.get(r.source) or {}).get("sourceDocument")
+        rec = store.nodes.get(r.source) or {}
+        src = rec.get("sourceDocument") or rec.get("wb:citekey")   # a board stub knows only its citekey
         if isinstance(src, str):
             sources.add(src)
     if not supports and not opposes:

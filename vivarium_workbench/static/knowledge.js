@@ -20,6 +20,7 @@
   const state = {
     data: {},                       // view name → payload
     tab: { graph: 'claims', spec: 'inputs' },
+    scope: 'graph',                 // Graph page: graph | board | all
     specMode: null,                 // draft | strict (client-side toggle over the stored mode)
     types: {},                      // node-type abbr → {name, color}
     cv: { page: null, mode: null, color: 'type', s: 1, tx: 0, ty: 0 },
@@ -140,15 +141,25 @@
   const root = (view) => document.getElementById('kn-' + view + '-root');
 
   // ---- Graph -----------------------------------------------------------------
+  const isBoard = (row) => String(row.graph || '').startsWith('imported/board-');
+  const inScope = (row) => state.scope === 'all' || (state.scope === 'board') === isBoard(row);
+  const SCOPE_NOTE = { graph: 'the pinned graph', board: 'the board (not yet in the graph)', all: 'the pinned graph and the board' };
+
   function renderGraph() {
     const d = state.data.graph, el = root('graph');
-    const n = d.claims.length;
-    const health = TIERS.filter((t) => d.health[t]).map((t) =>
-      `<span class="${t}" style="flex:${d.health[t]}" title="${d.health[t]} ${t}"></span>`).join('');
-    const legend = TIERS.map((t) => `<span>${chip(t, t)} <b>${d.health[t] || 0}</b></span>`).join('');
+    const claims = d.claims.filter(inScope);
+    const n = claims.length;
+    const tally = {};
+    claims.forEach((c) => { tally[c.tier] = (tally[c.tier] || 0) + 1; });
+    const health = TIERS.filter((t) => tally[t]).map((t) =>
+      `<span class="${t}" style="flex:${tally[t]}" title="${tally[t]} ${t}"></span>`).join('');
+    const legend = TIERS.map((t) => `<span>${chip(t, t)} <b>${tally[t] || 0}</b></span>`).join('');
+    const hasBoard = d.claims.some(isBoard) || d.evidence.some(isBoard);
+    const scopeSeg = hasBoard ? `<span class="kn-seg" style="float:right">${[['graph', 'Pinned graph'], ['board', 'Board'], ['all', 'All']].map(([v, label]) =>
+      `<button class="${state.scope === v ? 'active' : ''}" data-kn-act="scope:${v}">${label}</button>`).join('')}</span>` : '';
     const body = `
       <div class="kn-card">
-        <h3>Assumption health <span class="kn-count">· ${plural(n, 'claim')} the model rests on</span></h3>
+        <h3>Assumption health <span class="kn-count">· ${plural(n, 'claim')} in ${SCOPE_NOTE[state.scope]}</span>${scopeSeg}</h3>
         <div class="kn-health">${health}</div>
         <div class="kn-legend">${legend}</div>
         <details class="kn-small" style="margin-top:8px"><summary class="kn-muted">How a tier is computed (rubric v0)</summary>
@@ -157,8 +168,8 @@
           <b>mixed</b>: opposed, with support more than twice the opposition. <b>contested</b>: opposed, neither side dominant; left for a person.
           Evidence centrality is not in the export yet, so nothing is weighted.</p></details>
       </div>
-      ${tabs('graph', [['claims', 'Claims', d.claims.length], ['evidence', 'Evidence', d.evidence.length],
-                       ['questions', 'Questions', d.questions.length], ['backlog', 'Backlog', d.backlog.length],
+      ${tabs('graph', [['claims', 'Claims', n], ['evidence', 'Evidence', d.evidence.filter(inScope).length],
+                       ['questions', 'Questions', d.questions.filter(inScope).length], ['backlog', 'Backlog', d.backlog.filter(inScope).length],
                        ['queue', 'Write-back queue', d.queue.length]])}
       <div id="kn-graph-tab"></div>`;
     el.innerHTML = shell('graph', 'Graph',
@@ -173,7 +184,7 @@
     if (t === 'claims') {
       el.innerHTML = `<div class="kn-card kn-scroll"><table>
         <tr><th>Tier</th><th>Claim</th><th class="kn-num">Evidence</th><th class="kn-num">Sources</th><th>Feeds model input</th><th>On the board</th></tr>
-        ${d.claims.map((c) => `<tr class="kn-row" data-kn-node="${esc(c.id)}">
+        ${d.claims.filter(inScope).map((c) => `<tr class="kn-row" data-kn-node="${esc(c.id)}">
           <td>${tierChip(c.tier)}</td>
           <td>${esc(stripPrefix(c.title))} ${candChip(c.candidate)}${c.status ? `<div class="kn-muted kn-small">${inline(c.status)}</div>` : ''}</td>
           <td class="kn-num">${c.n_supports}${c.n_opposes ? ` / <span title="opposing">${c.n_opposes}</span>` : ''}</td>
@@ -184,7 +195,7 @@
     } else if (t === 'evidence') {
       el.innerHTML = `<div class="kn-card kn-scroll"><table>
         <tr><th>Data</th><th>Evidence</th><th>Source</th><th>Bears on</th></tr>
-        ${d.evidence.map((e) => `<tr class="kn-row" data-kn-node="${esc(e.id)}">
+        ${d.evidence.filter(inScope).map((e) => `<tr class="kn-row" data-kn-node="${esc(e.id)}">
           <td class="kn-thumb-cell">${e.figure
             ? `<img class="kn-thumb" src="${esc(figSrc(e.figure))}" alt="" loading="lazy">`
             : `<span class="kn-thumb none" title="${esc(e.grounding_status || 'no grounding recorded')}">${esc(e.grounding_status || 'no figure')}</span>`}
@@ -196,13 +207,13 @@
     } else if (t === 'questions') {
       el.innerHTML = `<div class="kn-card kn-scroll"><table>
         <tr><th>Question or goal</th><th>Type</th><th class="kn-num">Informed by</th></tr>
-        ${d.questions.map((q) => `<tr class="kn-row" data-kn-node="${esc(q.id)}">
+        ${d.questions.filter(inScope).map((q) => `<tr class="kn-row" data-kn-node="${esc(q.id)}">
           <td>${esc(stripPrefix(q.title))}</td><td class="kn-small kn-muted">${esc(q.platform || '')}</td>
           <td class="kn-num">${q.informed_by}</td></tr>`).join('')}</table></div>`;
     } else if (t === 'backlog') {
       el.innerHTML = `<div class="kn-card kn-scroll"><table>
         <tr><th>Request</th><th>Would settle</th><th>Blocks model input</th><th>Kind</th></tr>
-        ${d.backlog.map((r) => `<tr class="kn-row" data-kn-node="${esc(r.id)}">
+        ${d.backlog.filter(inScope).map((r) => `<tr class="kn-row" data-kn-node="${esc(r.id)}">
           <td>${esc(stripPrefix(r.title))} ${candChip(r.candidate)}</td>
           <td class="kn-small">${r.target ? refLine(r.target, 60) : '<span class="kn-muted">no target named</span>'}</td>
           <td>${r.blocks.map((b) => chip('waiting', b)).join(' ') || '<span class="kn-muted">—</span>'}</td>
@@ -399,6 +410,14 @@
     return byName || null;
   }
 
+  // A light wash of a node-type colour, for the body of a card.
+  function tint(hex) {
+    const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+    if (!m) return '#fff';
+    const n = parseInt(m[1], 16), mix = (c) => Math.round(c + (255 - c) * 0.88);
+    return `rgb(${mix(n >> 16)}, ${mix((n >> 8) & 255)}, ${mix(n & 255)})`;
+  }
+
   function shapeLook(s) {
     const mode = state.cv.color, nt = shapeType(s);
     const abbr = nt || (s.decision ? 'decision' : s.in_store === false ? 'not in store' : 'block');
@@ -421,10 +440,16 @@
     }
     const page = d.pages.find((p) => p.name === cv.page);
     if (!cv.mode || (cv.mode === 'diagram' && !page.backdrop)) cv.mode = page.backdrop ? 'diagram' : 'structure';
-    const depth = (p) => p.trail.length - 1;
-    const crumbs = d.pages.map((p) => `<button class="${p.name === cv.page ? 'active' : ''}" style="margin-left:${depth(p) * 10}px"
-        data-kn-act="cv-page:${esc(p.name)}" title="${esc(p.trail.join(' ▸ '))} — ${p.n_shapes} shapes, ${p.n_graph} in the store">${depth(p) ? '▸ ' : ''}${esc(short(p.name, 30))}
-        <span class="kn-muted">${p.n_graph}/${p.n_shapes}</span></button>`).join('');
+    // The trail of the current page, then its siblings and children: the tree is too wide for one row.
+    const trail = page.trail.map((name) => d.pages.find((p) => p.name === name));
+    const kids = d.pages.filter((p) => p.parent === page.name);
+    const sibs = d.pages.filter((p) => p.parent === page.parent && p.name !== page.name);
+    const btn = (p, cls) => `<button class="${cls || ''}${p.name === cv.page ? ' active' : ''}" data-kn-act="cv-page:${esc(p.name)}"
+        title="${esc(p.trail.join(' ▸ '))} — ${p.n_shapes} shapes, ${p.n_graph} in the store; from ${p.origin === 'tldraw-offline' ? 'the offline tldraw board' : 'the Roam canvas'}">${esc(short(p.name, 34))}
+        <span class="kn-muted">${p.n_graph}/${p.n_shapes}</span></button>`;
+    const crumbs = trail.map((p) => btn(p)).join('<span class="kn-muted">▸</span>')
+      + (kids.length ? `<span class="kn-cv-group"><span class="kn-muted kn-small">inside</span>${kids.map((p) => btn(p, 'child')).join('')}</span>` : '')
+      + (sibs.length ? `<span class="kn-cv-group"><span class="kn-muted kn-small">beside</span>${sibs.map((p) => btn(p, 'child')).join('')}</span>` : '');
     const seg = (key, opts) => `<span class="kn-seg">${opts.map(([v, label, off]) =>
       `<button class="${cv[key] === v ? 'active' : ''}" ${off ? 'disabled title="No exported drawing is attached to this page"' : ''} data-kn-act="cv-${key}:${v}">${label}</button>`).join('')}</span>`;
     const body = `
@@ -473,19 +498,29 @@
       }).join('');
       const marker = (k, c) => `<marker id="kn-arrow-${k}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="${c}"/></marker>`;
       html += `<svg class="kn-cv-arrows" width="1" height="1"><defs>${marker('supports', '#15803d')}${marker('opposes', '#b91c1c')}${marker('informs', '#7c3aed')}</defs>${arrows}</svg>`;
-      shapes.forEach((s) => {
+      const TRIAGE = { candidate: '☐ candidate', marked: '✅ to formalize', synced: '🔗 in the graph' };
+      const fromRoam = page.origin !== 'tldraw-offline';
+      const order = { node: 0, block: 0, note: 1, image: 2, label: 3, portal: 4 };
+      shapes.slice().sort((a, b) => order[a.kind] - order[b.kind]).forEach((s) => {
         if (s.kind === 'node' || s.kind === 'block') {
           const look = shapeLook(s);
-          html += `<div class="kn-sh card ${s.kind}" data-kn-node="${esc(s.id || '')}" data-kn-shape="${esc(s.shape)}" style="${box(s)}border-color:${look.color}">
-            ${look.tag ? `<span class="kn-sh-tag" style="background:${look.color};color:${inkOn(look.color)}">${esc(look.tag)}</span><br>` : ''}${inline(String(s.text || '').replace(/\[\[(\w+)\]\] - /, ''))}</div>`;
+          const text = String(s.text || '').replace(/\[\[(\w+)\]\] - /, '').replace(/^(CLM|EVD|HYP|ISS|REQ|QUE|RES) - /, '');
+          // On a Roam canvas the node card itself shows the node's figure; an offline board keeps it as its own image shape.
+          const fig = fromRoam && s.figure ? `<img class="kn-sh-fig" src="${esc(figSrc(s.figure))}" alt="" loading="lazy">` : '';
+          html += `<div class="kn-sh card ${s.kind}${s.dashed || s.formalize === 'candidate' ? ' dashed' : ''}" data-kn-node="${esc(s.id || '')}" data-kn-shape="${esc(s.shape)}"
+              style="${box(s)}border-color:${look.color};background:${tint(look.color)}">
+            ${look.tag ? `<span class="kn-sh-tag" style="background:${look.color};color:${inkOn(look.color)}">${esc(look.tag)}</span>` : ''}
+            ${s.formalize ? `<span class="kn-sh-triage">${TRIAGE[s.formalize]}</span>` : ''}<br>${inline(text)}${fig}</div>`;
         } else if (s.kind === 'note') {
           html += `<div class="kn-sh note" style="${box(s)}">${inline(s.text)}</div>`;
         } else if (s.kind === 'label') {
-          html += `<div class="kn-sh label" style="left:${s.x}px;top:${s.y}px">${esc(short(s.text, 90))}</div>`;
+          html += `<div class="kn-sh label" style="left:${s.x}px;top:${s.y}px;font-size:${s.size || 24}px;${s.w ? `width:${s.w}px;white-space:normal;` : ''}">${esc(s.w ? s.text : short(s.text, 110))}</div>`;
         } else if (s.kind === 'image') {
-          html += `<div class="kn-sh image" style="${box(s)}">image · ${esc(s.text || '')}</div>`;
+          const src = s.path ? asset(s.path) : s.url;
+          html += src ? `<img class="kn-sh picture" src="${esc(src)}" style="${box(s)}" alt="${esc(s.text || 'board image')}" loading="lazy">`
+            : `<div class="kn-sh image" style="${box(s)}">image · ${esc(s.text || '')}</div>`;
         } else if (s.kind === 'portal') {
-          html += `<div class="kn-sh portal" data-kn-act="cv-page:${esc(s.target)}" style="${box(s)}">▸ ${esc(s.text)}</div>`;
+          html += `<div class="kn-sh portal" data-kn-act="cv-page:${esc(s.target)}" style="${box(s)}"><div>▸ ${esc(s.text)}${s.subtitle ? `<small>${esc(s.subtitle)}</small>` : ''}</div></div>`;
         }
       });
     }
@@ -499,7 +534,10 @@
           `<span><i class="kn-sw" style="background:${typeColor(t)}"></i>${esc(t)} ${esc((state.types[t] || {}).name || '')}</span>`).join('');
     document.getElementById('kn-cv-foot').innerHTML =
       `<span><b>${shapes.length}</b> shapes · <b>${inStore}</b> joined to store records</span>${legend}
-       <span>${cv.mode === 'diagram' ? 'Diagram: live hotspots over the exported drawing.' : 'Structure: drawn from shape records alone (no image).'}</span>`;
+       <span>${cv.mode === 'diagram' ? 'Diagram: live hotspots over the exported drawing.' : 'Structure: drawn from shape records.'}
+         Page from ${page.origin === 'tldraw-offline' ? 'the offline tldraw board' : 'the Roam canvas'}.</span>
+       ${page.unlinked_children.length ? `<span>Sub-pages with no portal here: ${page.unlinked_children.map((c) =>
+          `<a class="kn-node" data-kn-act="cv-page:${esc(c)}">${esc(c)}</a>`).join(' · ')}</span>` : ''}`;
   }
 
   function pageBounds() {
@@ -711,7 +749,7 @@
       const isEvidence = !!n.context;
       const rel = (list, dir) => list.length ? `<ul>${list.map((r) =>
         `<li>${chip('outline', dir === 'in' ? (INVERSE[r.kind] || r.kind) : r.kind)} ${refLine(r.node, 110)}
-          <span class="kn-muted kn-small">· stated by ${esc(r.stated_by === 'graph' ? 'a stored relation' : r.stated_by === 'structure' ? 'block structure' : 'the workbench')}</span></li>`).join('')}</ul>` : '';
+          <span class="kn-muted kn-small">· stated by ${esc(r.stated_by === 'graph' ? 'a stored relation' : r.stated_by === 'structure' ? 'block structure' : r.stated_by === 'board' ? 'an arrow on the board' : 'the workbench')}</span></li>`).join('')}</ul>` : '';
       const notes = isEvidence && n.context.notes.length
         ? `<h4>Notes</h4>${n.context.notes.map((x) => `<details class="kn-dec"><summary>${esc(short(x.label, 90))}</summary><div class="kn-md">${inline(x.text)}</div></details>`).join('')}` : '';
       el.classList.toggle('wide', isEvidence);
@@ -796,6 +834,7 @@
       if (act === 'drawer-close') closeDrawer();
       else if (act === 'more') { const open = t.previousElementSibling.classList.toggle('open'); t.textContent = open ? 'less' : 'more'; }
       else if (act === 'spec-mode') { state.specMode = arg; renderSpec(); }
+      else if (act === 'scope') { state.scope = arg; renderGraph(); }
       else if (act === 'cv-page') { state.cv.page = arg; state.cv.mode = null; renderCanvas(); }
       else if (act === 'cv-mode') { state.cv.mode = arg; renderCanvas(); }
       else if (act === 'cv-color') { state.cv.color = arg; const v = { s: state.cv.s, tx: state.cv.tx, ty: state.cv.ty }; renderCanvas(); Object.assign(state.cv, v); applyView(); }

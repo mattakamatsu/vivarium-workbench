@@ -101,8 +101,9 @@ def _canvas_index(root: Path) -> dict[str, list[str]]:
         for key, uid_key in (("nodes", "uid"), ("blocks", "blockUid")):
             for shape in board.get(key, []):
                 uid = shape.get(uid_key)
-                if uid:
-                    out.setdefault(f"roam:{uid}", []).append(shape.get("page") or "")
+                nid = f"roam:{uid}" if uid else _board_id(shape)
+                if nid:
+                    out.setdefault(nid, []).append(shape.get("page") or "")
     return out
 
 
@@ -145,6 +146,13 @@ def evidence_context(store: Store, rec: dict) -> dict:
         "notes": [{"label": n.get("wb:label"), "text": n.get("wb:text")}
                   for n in as_list(rec.get("wb:note")) if isinstance(n, dict)],
     }
+
+
+def _board_id(shape: dict) -> Optional[str]:
+    """Store id of a board-only node box (one with a board kind and no graph uid)."""
+    if shape.get("kind") and shape.get("shapeId"):
+        return "board:" + str(shape["shapeId"]).split(":", 1)[-1]
+    return None
 
 
 def _pin(root: Path) -> dict:
@@ -441,8 +449,11 @@ def canvas_view(store: Store, board: Optional[str] = None) -> dict:
     blockers = {nid: True for i in as_list(card.get("spec:input"))
                 for nid in as_list(i.get("spec:pendingRequest"))}
 
-    def join(uid: Optional[str]) -> dict:
-        nid = f"roam:{uid}" if uid else None
+    remote = ms.read_json(store.root / "assets" / "remote.json", {})
+    origin = {p["name"]: p.get("origin") or data.get("format") or "roam-canvas"
+              for p in data.get("pages", [])}
+
+    def join(nid: Optional[str]) -> dict:
         rec = store.nodes.get(nid) if nid else None
         if rec is None:
             return {"id": nid, "in_store": False}
@@ -462,13 +473,16 @@ def canvas_view(store: Store, board: Optional[str] = None) -> dict:
 
     shapes = []
     for n in data.get("nodes", []):
+        nid = f"roam:{n['uid']}" if n.get("uid") else _board_id(n)
         shapes.append({"kind": "node", "shape": n["shapeId"], "page": n.get("page"),
                        "x": n["x"], "y": n["y"], "w": n.get("w", 400), "h": n.get("h", 120),
-                       "text": n.get("title"), "type": n.get("nodeTypeText"), **join(n.get("uid"))})
+                       "text": n.get("title"), "type": n.get("nodeTypeText"),
+                       "kind_abbr": n.get("kind"), "formalize": n.get("formalize"),
+                       "dashed": n.get("dash") == "dashed", **join(nid)})
     for b in data.get("blocks", []):
         shapes.append({"kind": "block", "shape": b["shapeId"], "page": b.get("page"),
                        "x": b["x"], "y": b["y"], "w": b.get("w", 400), "h": b.get("h", 180),
-                       "text": b.get("text"), **join(b.get("blockUid"))})
+                       "text": b.get("text"), **join(f"roam:{b['blockUid']}" if b.get("blockUid") else None)})
     for g in data.get("geos", []):
         if (g.get("text") or "").strip():
             shapes.append({"kind": "note", "shape": g["shapeId"], "page": g.get("page"),
@@ -476,34 +490,50 @@ def canvas_view(store: Store, board: Optional[str] = None) -> dict:
                            "text": g.get("text")})
     for t in data.get("texts", []):
         shapes.append({"kind": "label", "shape": t["shapeId"], "page": t.get("page"),
-                       "x": t["x"], "y": t["y"], "text": t.get("text")})
+                       "x": t["x"], "y": t["y"], "text": t.get("text"), "size": t.get("size"),
+                       "w": None if t.get("autoSize", True) else t.get("w")})
     for i in data.get("images", []):
         shapes.append({"kind": "image", "shape": i["shapeId"], "page": i.get("page"),
-                       "x": i["x"], "y": i["y"], "w": i["w"], "h": i["h"], "text": i.get("name")})
-    for s in data.get("subpages", []):
-        shapes.append({"kind": "portal", "shape": s["shapeId"], "page": s.get("page"),
-                       "x": s["x"], "y": s["y"], "w": s.get("w", 380), "h": s.get("h", 260),
-                       "text": s.get("title"), "target": s.get("targetPageName")})
+                       "x": i["x"], "y": i["y"], "w": i["w"], "h": i["h"], "text": i.get("name"),
+                       "path": i.get("src"), "url": None if i.get("src") else remote.get(i["shapeId"])})
+    for sp in data.get("subpages", []):
+        shapes.append({"kind": "portal", "shape": sp["shapeId"], "page": sp.get("page"),
+                       "x": sp["x"], "y": sp["y"], "w": sp.get("w", 380), "h": sp.get("h", 260),
+                       "text": sp.get("title"), "subtitle": sp.get("subtitle"),
+                       "target": sp.get("targetPageName")})
 
     by_id = {p["id"]: p for p in data.get("pages", [])}
-    pages = []
+    children: dict[Optional[str], list[dict]] = {}
     for p in data.get("pages", []):
-        trail, cur = [], p
-        while cur:
-            trail.insert(0, cur["name"])
-            cur = by_id.get(cur.get("parentPageId"))
+        parent = p.get("parentPageId") if p.get("parentPageId") in by_id else None
+        children.setdefault(parent, []).append(p)
+    ordered: list[tuple[dict, list[str]]] = []
+
+    def visit(p: dict, trail: list[str]) -> None:
+        ordered.append((p, trail + [p["name"]]))
+        for c in children.get(p["id"], []):
+            visit(c, trail + [p["name"]])
+
+    for root_page in children.get(None, []):
+        visit(root_page, [])
+    pages = []
+    for p, trail in ordered:
         mine = [s for s in shapes if s.get("page") == p["name"]]
+        portals = {s.get("target") for s in mine if s["kind"] == "portal"}
         pages.append({"name": p["name"], "trail": trail,
-                      "parent": (by_id.get(p.get("parentPageId")) or {}).get("name"),
+                      "parent": trail[-2] if len(trail) > 1 else None,
+                      "origin": origin.get(p["name"]),
                       "n_shapes": len(mine),
                       "n_graph": sum(1 for s in mine if s.get("in_store")),
+                      "unlinked_children": [c["name"] for c in children.get(p["id"], [])
+                                            if c["name"] not in portals],
                       "backdrop": (data.get("backdrops") or {}).get(p["name"])})
     return {
         "view": "canvas", "available": True, "pin": _pin(store.root), "types": _types(store),
         "board": {"id": path.stem, "title": data.get("title"), "uid": data.get("pageUid")},
         "boards": [p.stem for p in files],
         "pages": pages, "shapes": shapes,
-        "relations": [{"kind": str(r.get("label") or "").lower(), "from": r.get("fromShapeId"),
+        "relations": [{"kind": str(r.get("label") or "").strip().lower(), "from": r.get("fromShapeId"),
                        "to": r.get("toShapeId")} for r in data.get("relations", [])],
     }
 

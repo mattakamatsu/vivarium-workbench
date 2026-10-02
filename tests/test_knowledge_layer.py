@@ -252,3 +252,97 @@ def test_evidence_context_carries_the_data_artifact(ws_grounded: Path) -> None:
     # evidence with no figure says why
     row = next(e for e in kv.build(ws_grounded, "graph")["evidence"] if e["id"] == "ex:e2")
     assert row["figure"] is None and row["grounding_status"] == "not obtainable"
+
+
+# -- offline tldraw board ---------------------------------------------------------
+
+def _rt(text: str) -> dict:
+    return {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}]}
+
+
+def _tldraw(path: Path) -> Path:
+    """A minimal .tldraw file: a zip around a SQLite table of tldraw records."""
+    import base64, sqlite3, zipfile
+    png = base64.b64encode(b"\x89PNG fake").decode()
+    recs = [
+        {"id": "page:top", "typeName": "page", "name": "Top", "index": "a1", "meta": {}},
+        {"id": "page:cells", "typeName": "page", "name": "Cells", "index": "a2",
+         "meta": {"dgNested": {"parentPageId": "page:top"}}},
+        {"id": "page:orphan", "typeName": "page", "name": "Elsewhere", "index": "a3",
+         "meta": {"dgNested": {"parentPageId": "page:gone"}}},
+        {"id": "asset:fig-smith2020thing", "typeName": "asset", "type": "image",
+         "props": {"name": "smith2020thing.png", "src": f"data:image/png;base64,{png}"}},
+        {"id": "shape:clm", "typeName": "shape", "type": "geo", "parentId": "page:cells", "x": 0, "y": 0,
+         "meta": {"dgKind": "CLM"}, "props": {"w": 300, "h": 80, "growY": 20, "dash": "dashed", "richText": _rt("☐ CLM - cells jam")}},
+        {"id": "shape:evd", "typeName": "shape", "type": "geo", "parentId": "page:cells", "x": 400, "y": 0,
+         "meta": {"dgKind": "EVD"}, "props": {"w": 500, "h": 600, "url": "https://roamresearch.com/#/app/G/page/abcdefghi",
+                                              "richText": _rt("EVD - shape index fell  @smith2020thing")}},
+        {"id": "shape:gap", "typeName": "shape", "type": "geo", "parentId": "page:cells", "x": 0, "y": 300,
+         "meta": {"dgKind": "GAP"}, "props": {"w": 300, "h": 80, "richText": _rt("🔲 no claim yet")}},
+        {"id": "shape:img", "typeName": "shape", "type": "image", "parentId": "page:cells", "x": 420, "y": 200,
+         "meta": {}, "props": {"w": 400, "h": 300, "assetId": "asset:fig-smith2020thing"}},
+        {"id": "shape:arrow", "typeName": "shape", "type": "arrow", "parentId": "page:cells", "x": 0, "y": 0,
+         "meta": {}, "props": {"richText": _rt("supports")}},
+        {"id": "binding:1", "typeName": "binding", "type": "arrow", "fromId": "shape:arrow", "toId": "shape:evd",
+         "props": {"terminal": "start"}},
+        {"id": "binding:2", "typeName": "binding", "type": "arrow", "fromId": "shape:arrow", "toId": "shape:clm",
+         "props": {"terminal": "end"}},
+        {"id": "shape:portal", "typeName": "shape", "type": "dg-subpage", "parentId": "page:top", "x": 0, "y": 0,
+         "meta": {}, "props": {"w": 380, "h": 260, "title": "Cells", "targetPageId": "page:cells"}},
+        {"id": "shape:title", "typeName": "shape", "type": "text", "parentId": "page:top", "x": 0, "y": -100,
+         "meta": {}, "props": {"size": "l", "richText": _rt("Top")}},
+    ]
+    db = path.with_suffix(".sqlite")
+    con = sqlite3.connect(db)
+    con.execute("create table documents (id text primary key, state blob not null, lastChangedClock integer not null)")
+    con.executemany("insert into documents values (?,?,0)", [(r["id"], json.dumps(r)) for r in recs])
+    con.commit(); con.close()
+    with zipfile.ZipFile(path, "w") as z:
+        z.write(db, "db.sqlite")
+    return path
+
+
+def test_tldraw_board_is_read_as_structure(tmp_path: Path) -> None:
+    from vivarium_workbench.lib import tldraw_board as tb
+    board, assets = tb.read_board(_tldraw(tmp_path / "b.tldraw"))
+    assert [p["name"] for p in board["pages"]] == ["Top", "Cells", "Elsewhere"]
+    assert board["pages"][1]["parentPageId"] == "page:top"
+    by = {n["shapeId"]: n for n in board["nodes"]}
+    assert by["shape:clm"]["formalize"] == "candidate" and by["shape:clm"]["title"] == "CLM - cells jam"
+    assert by["shape:clm"]["h"] == 100                      # growY is part of the box
+    assert by["shape:evd"]["uid"] == "abcdefghi" and by["shape:evd"]["formalize"] == "synced"
+    assert board["relations"] == [{"shapeId": "shape:arrow", "label": "supports", "page": "Cells",
+                                   "fromShapeId": "shape:evd", "toShapeId": "shape:clm"}]
+    assert board["subpages"][0]["targetPageName"] == "Cells"
+    assert board["texts"][0]["size"] == 36
+    assert assets["asset:fig-smith2020thing"]["mime"] == "image/png"
+
+
+def test_merge_takes_empty_pages_from_the_offline_board(tmp_path: Path) -> None:
+    from vivarium_workbench.lib import tldraw_board as tb
+    offline, _ = tb.read_board(_tldraw(tmp_path / "b.tldraw"))
+    roam = {"format": "roam-canvas", "title": "Canvas/T",
+            "pages": [{"id": "r1", "name": "Top"}, {"id": "r2", "name": "Cells", "parentPageId": "r1"}],
+            "texts": [{"shapeId": "s:t", "text": "kept", "x": 0, "y": 0, "page": "Top"}]}
+    merged = tb.merge_boards(roam, offline)
+    origin = {p["name"]: p["origin"] for p in merged["pages"]}
+    assert origin == {"Top": "roam-canvas", "Cells": "tldraw-offline"}   # "Elsewhere" hangs off nothing kept
+    assert [t["text"] for t in merged["texts"]] == ["kept"]              # Top stays the Roam page
+    assert {n["shapeId"] for n in merged["nodes"]} == {"shape:clm", "shape:evd", "shape:gap"}
+    assert merged["subpages"] == []                                       # the offline Top page was not taken
+
+
+def test_board_nodes_become_store_records(tmp_path: Path) -> None:
+    from vivarium_workbench.lib import tldraw_board as tb
+    board, _ = tb.read_board(_tldraw(tmp_path / "b.tldraw"))
+    g = tb.board_graph(board, "b", "https://roamresearch.com/#/app/G/page/",
+                       {"shape:img": "wb:fig/board-smith2020thing"})["@graph"]
+    by = {r["@id"]: r for r in g}
+    assert by["board:clm"]["@type"] == ["wb:BoardClaim", "Claim"] and by["board:clm"]["wb:formalize"] == "candidate"
+    evd = by["roam:abcdefghi"]                              # a stub of the graph node, by its own id
+    assert evd["wb:stub"] is True and evd["wb:citekey"] == "@smith2020thing"
+    assert evd["wb:statement"] == "shape index fell"
+    assert evd["observationBase"] == ["wb:fig/board-smith2020thing"]    # the image sits inside the card
+    assert "board:gap" not in by                            # gaps stay board-only shapes
+    rel = by["board:rel-arrow"]
+    assert (rel["source"], rel["destination"]) == ("roam:abcdefghi", "board:clm") and "supports" in rel["@type"]
