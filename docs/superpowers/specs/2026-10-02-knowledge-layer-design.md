@@ -213,7 +213,7 @@ The discourse graph as the model sees it.
 
 `opposed` was added on 2026-10-02 (Matt's decision): before it, a claim with only opposing evidence read as `contested`, which should mean a real split.
 
-- **Scope.** A switch between the pinned graph, the board, and both, so the health of the specification's own claims is not mixed with board candidates.
+- **Scope.** A switch between the pinned graph (with what was accepted locally), the board, the shared local graph (candidates included), and all of them, so the health of the specification's own claims is not mixed with board candidates or with what agents have proposed.
 - **Local graph.** The spaces of §4.8: who is drafting what, what is waiting, and the latest transactions with the state of the chain. *Accept* and *Reject* in the write-back queue are real writes by the person at the workbench; *Push to graph* is not built.
 
 ### 5.2 Spec

@@ -149,8 +149,17 @@
 
   // ---- Graph -----------------------------------------------------------------
   const isBoard = (row) => String(row.graph || '').startsWith('imported/board-');
-  const inScope = (row) => state.scope === 'all' || (state.scope === 'board') === isBoard(row);
-  const SCOPE_NOTE = { graph: 'the pinned graph', board: 'the board (not yet in the graph)', all: 'the pinned graph and the board' };
+  const isLocal = (row) => row.graph === 'local';
+  // graph: the mirror plus what was accepted locally · board · local: the shared local graph,
+  // candidates included · all. Rejected records are never listed.
+  function inScope(row) {
+    if (state.scope === 'board') return isBoard(row);
+    if (state.scope === 'local') return isLocal(row);
+    if (state.scope === 'all') return true;
+    return !isBoard(row) && (!isLocal(row) || row.local_status === 'accepted');
+  }
+  const SCOPE_NOTE = { graph: 'the pinned graph and what was accepted locally', board: 'the board (not yet in the graph)',
+                       local: 'the shared local graph, candidates included', all: 'every space but scratch' };
 
   function renderGraph() {
     const d = state.data.graph, el = root('graph');
@@ -161,8 +170,10 @@
     const health = TIERS.filter((t) => tally[t]).map((t) =>
       `<span class="${t}" style="flex:${tally[t]}" title="${tally[t]} ${t}"></span>`).join('');
     const legend = TIERS.map((t) => `<span>${chip(t, t)} <b>${tally[t] || 0}</b></span>`).join('');
-    const hasBoard = d.claims.some(isBoard) || d.evidence.some(isBoard);
-    const scopeSeg = hasBoard ? `<span class="kn-seg" style="float:right">${[['graph', 'Pinned graph'], ['board', 'Board'], ['all', 'All']].map(([v, label]) =>
+    const rowsAll = d.claims.concat(d.evidence, d.questions, d.backlog);
+    const opts = [['graph', 'Pinned graph']].concat(rowsAll.some(isBoard) ? [['board', 'Board']] : [],
+      rowsAll.some(isLocal) ? [['local', 'Local']] : [], [['all', 'All']]);
+    const scopeSeg = opts.length > 2 ? `<span class="kn-seg" style="float:right">${opts.map(([v, label]) =>
       `<button class="${state.scope === v ? 'active' : ''}" data-kn-act="scope:${v}">${label}</button>`).join('')}</span>` : '';
     const body = `
       <div class="kn-card">
@@ -196,7 +207,7 @@
         <tr><th>Tier</th><th>Claim</th><th class="kn-num">Evidence</th><th class="kn-num">Sources</th><th>Feeds model input</th><th>On the board</th></tr>
         ${d.claims.filter(inScope).map((c) => `<tr class="kn-row" data-kn-node="${esc(c.id)}">
           <td>${tierChip(c.tier)}</td>
-          <td>${esc(stripPrefix(c.title))} ${candChip(c.candidate)}${c.status ? `<div class="kn-muted kn-small">${inline(c.status)}</div>` : ''}</td>
+          <td>${esc(stripPrefix(c.title))} ${candChip(c.candidate)}${c.local_status ? ' ' + chip(c.local_status === 'accepted' ? 'ok' : 'warning', c.local_status + ' locally') : ''}${c.status ? `<div class="kn-muted kn-small">${inline(c.status)}</div>` : ''}</td>
           <td class="kn-num">${c.n_supports}${c.n_opposes ? ` / <span title="opposing">${c.n_opposes}</span>` : ''}</td>
           <td class="kn-num">${c.n_sources}</td>
           <td>${c.inputs.map((i) => chip('info', i)).join(' ') || '<span class="kn-muted">—</span>'}</td>
@@ -292,7 +303,7 @@
         : `<div class="kn-empty kn-small"><a href="${asset(q.chart)}" target="_blank" rel="noopener">Open the chart</a><br>(not an image, so it is linked)</div>`)
       : (isResult ? '<div class="kn-empty kn-small">No chart attached. A result candidate needs its plot.</div>' : '');
     return `<div class="kn-card kn-qitem${chart ? '' : ' nochart'}"><div>
-        <div class="kn-qmeta">${typeChip(q.ntype || q.class)} ${status} ${demoChip(q.demo)}
+        <div class="kn-qmeta">${typeChip(q.ntype || q.class)} ${status} ${tierChip(q.tier)} ${demoChip(q.demo)}
           <span>proposed by <b>${esc(q.writer)}</b> · ${esc(when(q.created))}</span></div>
         <h4><a class="kn-node" data-kn-node="${esc(q.id)}">${inline(stripPrefix(q.title).replace(/ - @[^@]+$/, ''))}</a></h4>
         ${from ? `<div class="kn-small kn-muted">from ${from}</div>` : ''}

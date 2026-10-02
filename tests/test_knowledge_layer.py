@@ -143,7 +143,7 @@ def test_graph_view_health_backlog_and_queue(ws: Path) -> None:
     assert g["backlog"][0]["blocks"] == ["Rate"] and g["backlog"][0]["target"]["id"] == "ex:weak"
     assert [q["id"] for q in g["queue"]] == ["wb:res/1"]   # local evidence only
     assert g["queue"][0]["bears_on"][0]["kind"] == "informs"
-    assert all(e["id"] != "wb:res/1" for e in g["evidence"])
+    assert next(e for e in g["evidence"] if e["id"] == "wb:res/1")["local_status"] == "candidate"
 
 
 def test_spec_view_roles_status_and_bindings(ws: Path) -> None:
@@ -416,7 +416,9 @@ def test_scratch_write_then_submit_then_accept(ws_rw: Path) -> None:
     store = ms.load_store(ws_rw)
     assert store.graph_of["wb:res/r1"] == "local" and store.graph_of["wb:res/r1/rel1"] == "local"
     assert store.nodes["wb:res/r1"]["wb:candidateStatus"] == "candidate"
-    assert [q["id"] for q in kv.graph_view(store)["queue"]] == ["wb:res/r1"]
+    g = kv.graph_view(store)
+    assert [q["id"] for q in g["queue"]] == ["wb:res/r1"]
+    assert next(e for e in g["evidence"] if e["id"] == "wb:res/r1")["local_status"] == "candidate"
     # as a candidate it counts (2 for, 1 against: not more than twice, so contested),
     # unless only accepted relations are asked for
     assert ms.support_tier(store, "ex:solid")["tier"] == "contested"

@@ -191,6 +191,8 @@ def _queue_item(store: Store, nid: str, rec: dict) -> dict:
         "decided_by": store.title(str(decider)) if decider else None,
         "decided_on": rec.get("wb:decidedOn"), "reason": rec.get("wb:decisionReason"),
         "text": _text(rec), "demo": bool(rec.get("wb:demo")),
+        "tier": (ms.support_tier(store, nid)["tier"]
+                 if store.mira_class(rec) == "Claim" and not _is_decision(rec) else None),
     }
 
 
@@ -275,13 +277,14 @@ def graph_view(store: Store) -> dict:
             continue                         # someone's scratch space; see spaces_view
         if graph == "local" and rec.get("wb:candidateStatus"):
             queue.append(_queue_item(store, nid, rec))
-            if rec.get("wb:candidateStatus") != "accepted":
-                continue                     # undecided or rejected: not part of the graph yet
+            if rec.get("wb:candidateStatus") == "rejected":
+                continue
         base = {
             "id": nid, "title": store.title(nid), "ntype": store.node_type(rec),
             "platform": (store.platform_type(rec) or {}).get("label"),
             "candidate": store.is_candidate(rec),
             "graph": store.graph_of[nid],
+            "local_status": rec.get("wb:candidateStatus") if graph == "local" else None,
             "canvas_pages": sorted(set(on_canvas.get(nid, []))),
             "status": rec.get("attr_Status"),
         }
@@ -298,8 +301,7 @@ def graph_view(store: Store) -> dict:
                    "source": _ref(store, rec.get("sourceDocument")),
                    "bears_on": [{"kind": r.kind, "node": _ref(store, r.destination)}
                                 for r in store.rel_out(nid)]}
-            if store.graph_of[nid] != "local":
-                evidence.append(row)
+            evidence.append(row)
         elif cls == "Question" and not _is_decision(rec):
             questions.append({**base, "informed_by": len(store.rel_in(nid))})
         elif cls == "Request":
@@ -315,7 +317,7 @@ def graph_view(store: Store) -> dict:
     queue.sort(key=lambda q: q.get("created") or "", reverse=True)
     return {
         "view": "graph", "available": True, "pin": _pin(store.root), "types": _types(store),
-        "health": ms.tier_distribution(c["tier"] for c in claims),
+        "health": ms.tier_distribution(c["tier"] for c in claims if c["local_status"] in (None, "accepted")),
         "claims": claims, "evidence": evidence, "questions": questions,
         "backlog": backlog, "queue": queue,
         "counts": {"relations": len(store.relations),
