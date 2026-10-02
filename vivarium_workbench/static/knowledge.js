@@ -286,7 +286,9 @@
     const isResult = q.ntype === 'RES';
     const rels = q.bears_on.map((b) => `<div class="kn-qrel">proposed relation: ${chip('outline', b.kind)} ${refLine(b.node, 90)}</div>`).join('')
       + (q.target ? `<div class="kn-qrel">would settle: ${refLine(q.target, 90)}</div>` : '');
-    const rel = rels || `<div class="kn-qrel none">No relation proposed. It cannot be pushed until it names the claim or question it bears on.</div>`;
+    // Evidence has to bear on something to be worth pushing; a claim, hypothesis or request stands on its own.
+    const rel = rels || (q.class === 'Evidence'
+      ? `<div class="kn-qrel none">No relation proposed. It cannot be pushed until it names the claim or question it bears on.</div>` : '');
     const from = q.workbench_study ? `study <code>${esc(q.workbench_study)}</code> · run <code>${esc(q.run || '—')}</code>`
       : q.study ? `${nodeA(q.study, 60)} · ${esc(q.run || '')}` : '';
     const st = q.candidate_status;
