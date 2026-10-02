@@ -61,7 +61,7 @@ def _ref(store: Store, node_id: Optional[str]) -> Optional[dict]:
         return {"id": node_id, "title": node_id, "class": None, "missing": True,
                 "url": store.url(node_id)}
     out = {"id": node_id, "title": store.title(node_id), "class": store.mira_class(rec),
-           "candidate": store.is_candidate(rec)}
+           "ntype": store.node_type(rec), "candidate": store.is_candidate(rec)}
     if out["class"] == "Claim" and not _is_decision(rec):
         out["tier"] = ms.support_tier(store, node_id)["tier"]
     return out
@@ -106,6 +106,47 @@ def _canvas_index(root: Path) -> dict[str, list[str]]:
     return out
 
 
+def _types(store: Store) -> dict:
+    """abbr → {name, color}: the source graph's own colour scheme for node types."""
+    return {abbr: {"name": t.get("name"), "color": t.get("color")}
+            for abbr, t in store.node_types().items()}
+
+
+def _figures(store: Store, rec: dict) -> list[dict]:
+    """The data artifacts behind a piece of evidence: its observationBase figures,
+    or the chart a workbench result candidate carries."""
+    out = [f for f in (store.figure(fid) for fid in as_list(rec.get("observationBase"))
+                       if isinstance(fid, str)) if f]
+    if rec.get("wb:chart"):
+        out.append({"id": None, "ref": "chart", "caption": None, "path": rec["wb:chart"],
+                    "url": None, "cached": True})
+    return out
+
+
+def evidence_context(store: Store, rec: dict) -> dict:
+    """What the drawer shows beside an evidence statement: the figure it is read
+    from, where that sits in the paper, the take-home for the model, the method,
+    and caveats. All of it is carried by the record; nothing is inferred here."""
+    grounding = [{"ref": g.get("wb:ref"), "text": g.get("wb:text"), "status": g.get("wb:status")}
+                 for g in as_list(rec.get("wb:grounding")) if isinstance(g, dict)]
+    method, derived = rec.get("wb:method"), False
+    if not method and rec.get("wb:methodFromStatement"):
+        method, derived = rec["wb:methodFromStatement"], True
+    return {
+        "statement": rec.get("wb:statementFull") or rec.get("wb:statement"),
+        "figures": _figures(store, rec),
+        "fig_ref": next((g["ref"] for g in grounding if g["ref"]), None),
+        "status": next((g["status"] for g in grounding), None),
+        "grounding": grounding,
+        "take_home": rec.get("wb:takeHome"),
+        "method": method, "method_from_statement": derived,
+        "system": rec.get("wb:system"),
+        "caveats": as_list(rec.get("wb:caveat")),
+        "notes": [{"label": n.get("wb:label"), "text": n.get("wb:text")}
+                  for n in as_list(rec.get("wb:note")) if isinstance(n, dict)],
+    }
+
+
 def _pin(root: Path) -> dict:
     pins = ms.read_json(root / "pins.json", {})
     return pins if isinstance(pins, dict) else {}
@@ -124,7 +165,7 @@ def graph_view(store: Store) -> dict:
         if cls is None or ms._is_relation(rec):
             continue
         base = {
-            "id": nid, "title": store.title(nid),
+            "id": nid, "title": store.title(nid), "ntype": store.node_type(rec),
             "platform": (store.platform_type(rec) or {}).get("label"),
             "candidate": store.is_candidate(rec),
             "graph": store.graph_of[nid],
@@ -137,10 +178,15 @@ def graph_view(store: Store) -> dict:
                            "n_opposes": len(t["opposes"]), "n_sources": len(t["sources"]),
                            "inputs": grounded.get(nid, [])})
         elif cls == "Evidence":
+            ctx = evidence_context(store, rec)
             row = {**base,
+                   "figure": (ctx["figures"] or [None])[0], "fig_ref": ctx["fig_ref"],
+                   "grounding_status": ctx["status"],
                    "source": _ref(store, rec.get("sourceDocument")),
                    "bears_on": [{"kind": r.kind, "node": _ref(store, r.destination)}
                                 for r in store.rel_out(nid)]}
+            if store.graph_of[nid].startswith("spaces/"):
+                continue                     # an agent's scratch space; see spaces_view
             if store.graph_of[nid] == "local":
                 queue.append({**row,
                               "study": _ref(store, rec.get("observationOriginActivity")),
@@ -166,7 +212,7 @@ def graph_view(store: Store) -> dict:
     backlog.sort(key=lambda r: (-len(r["blocks"]), r["target"] is None, r["title"]))
     queue.sort(key=lambda q: q.get("created") or "", reverse=True)
     return {
-        "view": "graph", "available": True, "pin": _pin(store.root),
+        "view": "graph", "available": True, "pin": _pin(store.root), "types": _types(store),
         "health": ms.tier_distribution(c["tier"] for c in claims),
         "claims": claims, "evidence": evidence, "questions": questions,
         "backlog": backlog, "queue": queue,
@@ -309,7 +355,7 @@ def spec_view(store: Store, study_slugs: Optional[set[str]] = None) -> dict:
     stages.sort(key=lambda s: s["number"] or 99)
 
     view = {
-        "view": "spec", "available": True, "pin": _pin(store.root),
+        "view": "spec", "available": True, "pin": _pin(store.root), "types": _types(store),
         "title": store.title(card["@id"]),
         "document": next(({"id": i, "title": store.title(i)} for i, r in store.nodes.items()
                           if "schema:CreativeWork" in types_of(r)), None),
@@ -401,8 +447,10 @@ def canvas_view(store: Store, board: Optional[str] = None) -> dict:
         if rec is None:
             return {"id": nid, "in_store": False}
         cls = store.mira_class(rec)
-        out = {"id": nid, "in_store": True, "class": cls, "candidate": store.is_candidate(rec),
-               "decision": _is_decision(rec)}
+        out = {"id": nid, "in_store": True, "class": cls, "ntype": store.node_type(rec),
+               "candidate": store.is_candidate(rec), "decision": _is_decision(rec)}
+        if cls == "Evidence":
+            out["figure"] = (_figures(store, rec) or [None])[0]
         if cls == "Claim" and not _is_decision(rec):
             out["tier"] = ms.support_tier(store, nid)["tier"]
         names = grounded.get(nid, [])
@@ -451,7 +499,7 @@ def canvas_view(store: Store, board: Optional[str] = None) -> dict:
                       "n_graph": sum(1 for s in mine if s.get("in_store")),
                       "backdrop": (data.get("backdrops") or {}).get(p["name"])})
     return {
-        "view": "canvas", "available": True, "pin": _pin(store.root),
+        "view": "canvas", "available": True, "pin": _pin(store.root), "types": _types(store),
         "board": {"id": path.stem, "title": data.get("title"), "uid": data.get("pageUid")},
         "boards": [p.stem for p in files],
         "pages": pages, "shapes": shapes,
@@ -501,7 +549,7 @@ def store_view(store: Store) -> dict:
                          "demo": bool(agent.get("wb:demo"))})
     accounts.sort(key=lambda a: -a["records"])
     return {
-        "view": "store", "available": True, "pin": _pin(store.root),
+        "view": "store", "available": True, "pin": _pin(store.root), "types": _types(store),
         "root": str(store.root.name) + "/",
         "totals": {"records": len(store.nodes), "relations": len(store.relations)},
         "by_class": dict(sorted(by_class.items(), key=lambda kv: -kv[1])),
@@ -529,7 +577,8 @@ def nodes_view(store: Store, cls: Optional[str] = None, q: Optional[str] = None,
         title = store.title(nid)
         if ql and ql not in title.lower() and ql not in nid.lower():
             continue
-        rows.append({"id": nid, "title": title, "class": c, "graph": store.graph_of[nid],
+        rows.append({"id": nid, "title": title, "class": c, "ntype": store.node_type(rec),
+                     "graph": store.graph_of[nid],
                      "candidate": (not is_rel) and store.is_candidate(rec)})
     return {"total": len(rows), "nodes": rows[:limit]}
 
@@ -541,6 +590,7 @@ def node_view(store: Store, node_id: str) -> Optional[dict]:
     cls = store.mira_class(rec)
     out: dict[str, Any] = {
         "id": node_id, "title": store.title(node_id), "class": cls,
+        "ntype": store.node_type(rec), "types": _types(store),
         "platform": (store.platform_type(rec) or {}).get("label"),
         "candidate": store.is_candidate(rec), "decision": _is_decision(rec),
         "graph": store.graph_of[node_id], "url": store.url(node_id),
@@ -560,7 +610,10 @@ def node_view(store: Store, node_id: str) -> Optional[dict]:
     if cls == "Claim" and not out["decision"]:
         out["tier"] = ms.support_tier(store, node_id)
     if cls == "Evidence":
-        out["cited_by"] = [r["name"] for r in as_list((_model_card(store) or {}).get("spec:readout"))
+        out["context"] = evidence_context(store, rec)
+        out["study"] = _ref(store, rec.get("observationOriginActivity"))
+        out["run"] = rec.get("wb:run")
+        out["cited_by"] = [str(r.get("schema:name")) for r in as_list((_model_card(store) or {}).get("spec:readout"))
                            if any(c.get("spec:evidence") == node_id
                                   for c in as_list(r.get("spec:comparator")))]
     return out

@@ -8,6 +8,11 @@ Assembles, from files kept outside this repository:
       bindings.yaml                 → bindings.yaml
       tx.jsonl                      → tx.jsonl
       canvas-<board>.json           → canvas/<board>.json  (a board read as structure)
+      grammar.json                  → grammar.json         (node types, colours, relation types)
+      grounding.jsonld (optional)   → graph/imported/<source>-grounding.jsonld  (an overlay:
+                                      figures and context for evidence nodes)
+      remote-figures.json (optional)→ assets/remote.json   (figure id → URL; git-ignored,
+                                      because those URLs carry access tokens)
   * a clone of MIRA-science/schema  → context.jsonld, shapes/mira.shacl, and a
     SHACL run written to validation.json (needs rdflib + pyshacl; skipped without)
 
@@ -89,6 +94,16 @@ def main() -> int:
     # 3. side files
     shutil.copyfile(demo / "bindings.yaml", root / "bindings.yaml")
     shutil.copyfile(demo / "tx.jsonl", root / "tx.jsonl")
+    if (demo / "grammar.json").is_file():
+        shutil.copyfile(demo / "grammar.json", root / "grammar.json")
+    if (demo / "grounding.jsonld").is_file():
+        shutil.copyfile(demo / "grounding.jsonld",
+                        root / "graph" / "imported" / f"{a.source}-grounding.jsonld")
+    if (demo / "remote-figures.json").is_file():
+        shutil.copyfile(demo / "remote-figures.json", root / "assets" / "remote.json")
+    # Figures are crops of published papers and their remote URLs carry tokens:
+    # neither belongs in the workspace's git history.
+    (root / "assets" / ".gitignore").write_text("remote.json\nfigures/\n")
 
     # 4. boards
     boards = []

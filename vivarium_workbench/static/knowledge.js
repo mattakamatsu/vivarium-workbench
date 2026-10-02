@@ -21,6 +21,7 @@
     data: {},                       // view name → payload
     tab: { graph: 'claims', spec: 'inputs' },
     specMode: null,                 // draft | strict (client-side toggle over the stored mode)
+    types: {},                      // node-type abbr → {name, color}
     cv: { page: null, mode: null, color: 'type', s: 1, tx: 0, ty: 0 },
     store: { cls: '', q: '' },
   };
@@ -39,6 +40,7 @@
     let h = esc(s);
     h = h.replace(/`([^`]+)`/g, '<code>$1</code>');
     h = h.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    h = h.replace(/__([^_]+)__/g, '<em>$1</em>').replace(/\^\^([^^]+)\^\^/g, '<mark>$1</mark>');
     h = h.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, (m, label, url) => {
       const roam = url.match(/roamresearch\.com\/#\/app\/[^/]+\/page\/([\w-]+)$/);
       return roam
@@ -64,10 +66,31 @@
     return '<div class="kn-md">' + html + '</div>';
   }
 
+  // Node-type chips use the source graph's own colours (state.types, from mira/grammar.json).
+  const CLASS_ABBR = { Question: 'QUE', Claim: 'CLM', Evidence: 'EVD', Request: 'REQ', SourceDocument: 'SRC', Result: 'RES' };
+  function inkOn(hex) {
+    const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+    if (!m) return '#fff';
+    const n = parseInt(m[1], 16), r = n >> 16, g = (n >> 8) & 255, b = n & 255;
+    return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? '#1f2937' : '#fff';
+  }
+  const typeColor = (key) => {
+    const t = state.types[key] || state.types[CLASS_ABBR[key]];
+    return t ? t.color : null;
+  };
+
   const chip = (cls, text, title) =>
     `<span class="kn-chip ${esc(cls)}"${title ? ` title="${esc(title)}"` : ''}>${esc(text)}</span>`;
   const tierChip = (tier) => (tier ? chip(tier, tier, 'support tier') : '');
-  const typeChip = (cls, label) => (cls ? `<span class="kn-type ${esc(cls)}">${esc(label || ABBR[cls] || cls)}</span>` : '');
+  function typeChip(key, label) {
+    if (!key) return '';
+    const abbr = state.types[key] ? key : (CLASS_ABBR[key] || null);
+    const color = typeColor(key);
+    const text = label || abbr || ABBR[key] || key;
+    return color
+      ? `<span class="kn-type" style="background:${color};border-color:${color};color:${inkOn(color)}" title="${esc((state.types[abbr] || {}).name || '')}">${esc(text)}</span>`
+      : `<span class="kn-type plain">${esc(text)}</span>`;
+  }
   const candChip = (isCandidate) => (isCandidate ? chip('outline', 'candidate', 'not yet a formal node in the graph') : '');
   const demoChip = (isDemo) => (isDemo ? chip('demo', 'staged for the mockup', 'this record was written by hand to stage the mockup') : '');
 
@@ -76,7 +99,8 @@
     const t = stripPrefix(ref.title);
     return `<a class="kn-node" data-kn-node="${esc(ref.id)}" title="${esc(t)}">${esc(max ? short(t, max) : t)}</a>`;
   }
-  const refLine = (ref, max) => (ref ? `${typeChip(ref.class)} ${nodeA(ref, max)} ${tierChip(ref.tier)} ${candChip(ref.candidate)}` : '');
+  const refLine = (ref, max) => (ref ? `${typeChip(ref.ntype || ref.class)} ${nodeA(ref, max)} ${tierChip(ref.tier)} ${candChip(ref.candidate)}` : '');
+  const figSrc = (f) => (f ? (f.path ? asset(f.path) : f.url) : null);
 
   function toast(html) {
     document.querySelectorAll('.kn-toast').forEach((n) => n.remove());
@@ -159,9 +183,13 @@
         </tr>`).join('')}</table></div>`;
     } else if (t === 'evidence') {
       el.innerHTML = `<div class="kn-card kn-scroll"><table>
-        <tr><th>Evidence</th><th>Source</th><th>Bears on</th></tr>
+        <tr><th>Data</th><th>Evidence</th><th>Source</th><th>Bears on</th></tr>
         ${d.evidence.map((e) => `<tr class="kn-row" data-kn-node="${esc(e.id)}">
-          <td><div class="kn-clamp">${esc(stripPrefix(e.title))}</div>${candChip(e.candidate)}</td>
+          <td class="kn-thumb-cell">${e.figure
+            ? `<img class="kn-thumb" src="${esc(figSrc(e.figure))}" alt="" loading="lazy">`
+            : `<span class="kn-thumb none" title="${esc(e.grounding_status || 'no grounding recorded')}">${esc(e.grounding_status || 'no figure')}</span>`}
+            ${e.fig_ref ? `<div class="kn-figref">${esc(e.fig_ref)}</div>` : ''}</td>
+          <td><div class="kn-clamp">${inline(stripPrefix(e.title).replace(/ - @[\w-]+$/, ''))}</div>${candChip(e.candidate)}</td>
           <td class="kn-small">${e.source ? nodeA(e.source, 40) : chip('warning', 'no source document')}</td>
           <td class="kn-small kn-stack">${e.bears_on.map((b) => `<div>${chip('outline', b.kind)} ${refLine(b.node, 60)}</div>`).join('') || '<span class="kn-muted">nothing yet</span>'}</td>
         </tr>`).join('')}</table></div>`;
@@ -193,7 +221,7 @@
       ? `study <code>${esc(q.workbench_study)}</code> · run <code>${esc(q.run || '—')}</code>`
       : `${nodeA(q.study, 60)} · ${esc(q.run || '')}`;
     return `<div class="kn-card kn-qitem"><div>
-        <div class="kn-qmeta">${typeChip('Result')} ${chip('outline', q.candidate_status || 'candidate')} ${demoChip(q.demo)}
+        <div class="kn-qmeta">${typeChip('RES')} ${chip('outline', q.candidate_status || 'candidate')} ${demoChip(q.demo)}
           <span>proposed by <b>${esc(q.writer)}</b> · ${esc(when(q.created))}</span></div>
         <h4><a class="kn-node" data-kn-node="${esc(q.id)}">${esc(stripPrefix(q.title))}</a></h4>
         <div class="kn-small kn-muted">from ${from}</div>
@@ -287,7 +315,7 @@
               · ${g.provenance.some((p) => p.page) ? 'page pinned' : 'no page or quote pinned'}</div></div>`).join('')
             || '<span class="kn-muted">no grounding claim</span>'}</td>
           <td class="kn-small kn-stack" style="min-width:170px">${i.open_choices.map(choiceChip).join(' ')}
-            ${i.pending_requests.map((r) => `<div>${typeChip('Request')} ${nodeA(r, 46)}</div>`).join('')}
+            ${i.pending_requests.map((r) => `<div>${typeChip('REQ')} ${nodeA(r, 46)}</div>`).join('')}
             ${!i.open_choices.length && !i.pending_requests.length ? '<span class="kn-muted">—</span>' : ''}</td>
           <td class="kn-small" style="min-width:210px">${i.binding
             ? `${chip(i.binding.state === 'bound' ? 'ok' : 'dashed', i.binding.state, i.binding.state === 'bound' ? 'the study exists' : 'proposed: the study is not built yet')}
@@ -304,8 +332,8 @@
           <td>${chip(r.role === 'calibration' ? 'warning' : 'outline', r.role, r.role_note)}</td>
           <td>${r.provisional ? chip('warning', 'provisional') : chip('ok', 'yes')}<div class="kn-inline" style="margin-top:4px">${r.open_choices.map(choiceChip).join(' ')}</div></td>
           <td class="kn-small kn-stack" style="min-width:260px">${r.comparators.map((c) => `<div>${inline(c.description || '')}
-              ${c.evidence ? `<div>${typeChip('Evidence')} ${nodeA(c.evidence, 60)}</div>` : ''}
-              ${c.source ? `<div class="kn-muted">${typeChip('SourceDocument')} ${nodeA(c.source, 50)}</div>` : (c.evidence ? '' : `<div>${chip('warning', 'no source in the graph')}</div>`)}</div>`).join('')}</td>
+              ${c.evidence ? `<div>${typeChip('EVD')} ${nodeA(c.evidence, 60)}</div>` : ''}
+              ${c.source ? `<div class="kn-muted">${typeChip('SRC')} ${nodeA(c.source, 50)}</div>` : (c.evidence ? '' : `<div>${chip('warning', 'no source in the graph')}</div>`)}</div>`).join('')}</td>
           <td class="kn-small kn-muted">no workbench run reports it yet</td>
           <td><div class="kn-inline">${lintMarks(r.name) || chip('ok', 'clean')}</div></td>
         </tr>`).join('')}</table></div>`;
@@ -357,17 +385,23 @@
   }
 
   // ---- Canvas ----------------------------------------------------------------
-  const TYPE_COLOR = { Question: '#7c3aed', Claim: '#1d4ed8', Evidence: '#15803d', Request: '#c2410c',
-                       SourceDocument: '#4b5563', Study: '#4b5563', Decision: '#4338ca' };
+  const BOARD_KIND = { ISS: 'REQ' };     // the offline board says ISS where the graph says REQ
   const TIER_COLOR = { solid: '#15803d', mixed: '#0f766e', weak: '#b45309', untested: '#6b7280', contested: '#b91c1c' };
   const FAINT = '#cbd5e1';
   const INVERSE = { supports: 'supported by', opposes: 'opposed by', informs: 'informed by', addresses: 'addressed by' };
 
-  function shapeClass(s) { return s.decision ? 'Decision' : (s.class || (s.type === 'Issue' ? 'Request' : s.type)); }
+  // A shape's node type: from its store record, else from what the board itself says it is.
+  function shapeType(s) {
+    if (s.decision) return null;
+    if (s.ntype) return s.ntype;
+    if (s.kind_abbr) return BOARD_KIND[s.kind_abbr] || s.kind_abbr;
+    const byName = Object.keys(state.types).find((k) => state.types[k].name === s.type);
+    return byName || null;
+  }
 
   function shapeLook(s) {
-    const mode = state.cv.color, cls = shapeClass(s);
-    const abbr = ABBR[cls] || (s.in_store === false ? 'not in store' : 'block');
+    const mode = state.cv.color, nt = shapeType(s);
+    const abbr = nt || (s.decision ? 'decision' : s.in_store === false ? 'not in store' : 'block');
     if (mode === 'tier') {
       if (s.tier) return { color: TIER_COLOR[s.tier], tag: s.tier };
       return { color: FAINT, tag: '' };
@@ -377,7 +411,7 @@
       if (s.blocks_input) return { color: '#c2410c', tag: 'blocks an input' };
       return { color: FAINT, tag: '' };
     }
-    return { color: TYPE_COLOR[cls] || '#9ca3af', tag: abbr + (s.candidate ? ' candidate' : '') };
+    return { color: typeColor(nt) || '#9ca3af', tag: abbr + (s.candidate ? ' candidate' : '') };
   }
 
   function renderCanvas() {
@@ -425,7 +459,7 @@
       shapes.filter((s) => s.kind === 'node' || s.kind === 'block').forEach((s) => {
         const look = shapeLook(s);
         html += `<div class="kn-sh hot" data-kn-node="${esc(s.id || '')}" data-kn-shape="${esc(s.shape)}" style="${box(s)}border-color:${look.color}">
-          ${look.tag ? `<span class="kn-sh-tag" style="background:${look.color}">${esc(look.tag)}</span>` : ''}</div>`;
+          ${look.tag ? `<span class="kn-sh-tag" style="background:${look.color};color:${inkOn(look.color)}">${esc(look.tag)}</span>` : ''}</div>`;
       });
     } else {
       const byId = {};
@@ -443,7 +477,7 @@
         if (s.kind === 'node' || s.kind === 'block') {
           const look = shapeLook(s);
           html += `<div class="kn-sh card ${s.kind}" data-kn-node="${esc(s.id || '')}" data-kn-shape="${esc(s.shape)}" style="${box(s)}border-color:${look.color}">
-            ${look.tag ? `<span class="kn-sh-tag" style="background:${look.color}">${esc(look.tag)}</span><br>` : ''}${inline(String(s.text || '').replace(/\[\[(\w+)\]\] - /, ''))}</div>`;
+            ${look.tag ? `<span class="kn-sh-tag" style="background:${look.color};color:${inkOn(look.color)}">${esc(look.tag)}</span><br>` : ''}${inline(String(s.text || '').replace(/\[\[(\w+)\]\] - /, ''))}</div>`;
         } else if (s.kind === 'note') {
           html += `<div class="kn-sh note" style="${box(s)}">${inline(s.text)}</div>`;
         } else if (s.kind === 'label') {
@@ -461,7 +495,8 @@
       ? TIERS.map((t) => `<span><i class="kn-sw" style="background:${TIER_COLOR[t]}"></i>${t}</span>`).join('')
       : cv.color === 'binding'
         ? `<span><i class="kn-sw" style="background:#1e40af"></i>grounds a model input</span><span><i class="kn-sw" style="background:#c2410c"></i>request that blocks an input</span>`
-        : ['Question', 'Claim', 'Evidence', 'Request'].map((t) => `<span><i class="kn-sw" style="background:${TYPE_COLOR[t]}"></i>${t}</span>`).join('');
+        : [...new Set(shapes.map(shapeType).filter(Boolean))].map((t) =>
+          `<span><i class="kn-sw" style="background:${typeColor(t)}"></i>${esc(t)} ${esc((state.types[t] || {}).name || '')}</span>`).join('');
     document.getElementById('kn-cv-foot').innerHTML =
       `<span><b>${shapes.length}</b> shapes · <b>${inStore}</b> joined to store records</span>${legend}
        <span>${cv.mode === 'diagram' ? 'Diagram: live hotspots over the exported drawing.' : 'Structure: drawn from shape records alone (no image).'}</span>`;
@@ -628,6 +663,41 @@
     return el;
   }
 
+  const GROUNDING_NOTE = {
+    'not obtainable': 'No figure: the paper is paywalled and has no open-access copy.',
+    'not pulled': 'No figure yet: the paper is free to read, but the panel has not been captured.',
+    'text only': 'No figure: the value is stated in the text of the paper, not in a panel.',
+    'panel not captured': 'No figure yet: the panel is named but was not captured.',
+  };
+
+  // A block of text that starts clamped and opens on "more".
+  const clamp = (html) => `<div class="kn-more">${html}</div><a class="kn-more-toggle" data-kn-act="more">more</a>`;
+
+  // The evidence card: the data artifact first, then the statement, then a short
+  // context (take-home, method, where it sits in the paper, caveats).
+  function evidenceCard(n) {
+    const c = n.context, figs = c.figures || [];
+    const src = n.source ? stripPrefix(n.source.title) : null;
+    const where = [c.fig_ref, src, n.run ? 'run ' + n.run : null].filter(Boolean).join(' · ');
+    const figure = figs.length
+      ? figs.map((f) => `<a class="kn-evd-fig" href="${esc(figSrc(f))}" target="_blank" rel="noopener" title="Open the figure at full size">
+            <img src="${esc(figSrc(f))}" alt="${esc(f.ref || 'figure')} for this evidence"></a>`).join('')
+      : `<div class="kn-evd-fig none">${esc(GROUNDING_NOTE[c.status] || 'No figure is recorded for this evidence.')}</div>`;
+    const row = (label, html, extra) => (html ? `<div class="kn-evd-row"><div class="kn-evd-label">${label}${extra || ''}</div><div>${html}</div></div>` : '');
+    const paper = (c.grounding || []).filter((g) => g.text).map((g) =>
+      `${g.ref ? `<b>${esc(g.ref)}.</b> ` : ''}${inline(g.text)}`).join('<br>');
+    return `
+      <div class="kn-evd-where">${esc(where)}</div>
+      ${figure}
+      <div class="kn-evd-statement">${inline(c.statement || stripPrefix(n.title))}</div>
+      ${row('Take-home', c.take_home ? clamp(inline(c.take_home)) : '')}
+      ${row('Method', c.method ? inline(c.method) : '', c.method_from_statement ? ' <span class="kn-evd-hint">from the statement</span>' : '')}
+      ${row('System', c.system ? inline(c.system) : '')}
+      ${row('In the paper', paper ? clamp(paper) : '')}
+      ${(c.caveats || []).map((t) => `<div class="kn-evd-caveat">${inline(t)}</div>`).join('')}
+      ${n.study ? row('From', `${refLine(n.study, 80)}`) : ''}`;
+  }
+
   function openNode(id, fallbackUrl) {
     api('/api/mira/node?id=' + encodeURIComponent(id)).then((d) => {
       const n = d && d.node;
@@ -636,17 +706,21 @@
         else toast(`<code>${esc(id)}</code> is not in the store. It is outside the pinned subtree.`);
         return;
       }
+      if (n.types) state.types = n.types;
       const el = drawer();
-      const cls = n.decision ? 'Decision' : n.class;
+      const isEvidence = !!n.context;
       const rel = (list, dir) => list.length ? `<ul>${list.map((r) =>
         `<li>${chip('outline', dir === 'in' ? (INVERSE[r.kind] || r.kind) : r.kind)} ${refLine(r.node, 110)}
           <span class="kn-muted kn-small">· stated by ${esc(r.stated_by === 'graph' ? 'a stored relation' : r.stated_by === 'structure' ? 'block structure' : 'the workbench')}</span></li>`).join('')}</ul>` : '';
+      const notes = isEvidence && n.context.notes.length
+        ? `<h4>Notes</h4>${n.context.notes.map((x) => `<details class="kn-dec"><summary>${esc(short(x.label, 90))}</summary><div class="kn-md">${inline(x.text)}</div></details>`).join('')}` : '';
+      el.classList.toggle('wide', isEvidence);
       el.innerHTML = `
         <div class="kn-drawer-top">
-          <div class="kn-inline">${typeChip(cls, n.raw && String(n.raw['@type']).includes('ResultCandidate') ? 'RES' : null)} ${candChip(n.candidate)} ${n.tier ? tierChip(n.tier.tier) : ''} ${demoChip(n.raw && n.raw['wb:demo'])}</div>
+          <div class="kn-inline">${n.decision ? typeChip('Decision', 'DECISION') : typeChip(n.ntype || n.class)} ${candChip(n.candidate)} ${n.tier ? tierChip(n.tier.tier) : ''} ${demoChip(n.raw && n.raw['wb:demo'])}</div>
           <button class="kn-btn" data-kn-act="drawer-close" aria-label="Close">Close</button></div>
-        <h3>${esc(stripPrefix(n.title))}</h3>
-        <div class="kn-small kn-muted">${esc(n.platform || n.class || 'record')} · graph <code>${esc(n.graph)}</code> · written by ${esc(n.writer)}${n.created ? ' · ' + esc(when(n.created)) : ''}</div>
+        ${isEvidence ? evidenceCard(n) : `<h3>${esc(stripPrefix(n.title))}</h3>`}
+        <div class="kn-small kn-muted" style="margin-top:8px">${esc(n.platform || n.class || 'record')} · graph <code>${esc(n.graph)}</code> · written by ${esc(n.writer)}${n.created ? ' · ' + esc(when(n.created)) : ''}</div>
         <div class="kn-inline" style="margin-top:8px">
           ${n.url ? `<a class="kn-btn" href="${esc(n.url)}" target="_blank" rel="noopener">Open in Roam</a>` : ''}
           ${n.canvas_pages.map((p) => `<button class="kn-btn" data-kn-canvas="${esc(p)}" data-kn-focus="${esc(n.id)}">On the board: ${esc(short(p, 26))}</button>`).join('')}
@@ -655,11 +729,12 @@
         ${n.inputs.length ? `<h4>Grounds model input</h4><div class="kn-inline">${n.inputs.map((i) => chip('info', i)).join(' ')}</div>` : ''}
         ${n.cited_by && n.cited_by.length ? `<h4>Comparator for readout</h4><div class="kn-inline">${n.cited_by.map((i) => chip('info', i)).join(' ')}</div>` : ''}
         ${n.tier ? `<h4>Support</h4><div>${tierChip(n.tier.tier)} ${plural(n.tier.supports.length, 'supporting node')}, ${n.tier.opposes.length} opposing, ${plural(n.tier.sources.length, 'distinct source')}</div>` : ''}
+        ${n.relations_out.length ? `<h4>${isEvidence ? 'Bears on' : 'It points at'}</h4>${rel(n.relations_out, 'out')}` : ''}
         ${n.source ? `<h4>Source document</h4><div>${refLine(n.source, 110)}</div>` : ''}
         ${n.target ? `<h4>Would settle</h4><div>${refLine(n.target, 110)}</div>` : ''}
         ${n.relations_in.length ? `<h4>Pointing at it</h4>${rel(n.relations_in, 'in')}` : ''}
-        ${n.relations_out.length ? `<h4>It points at</h4>${rel(n.relations_out, 'out')}` : ''}
-        ${n.text ? `<h4>Content</h4>${md(n.text)}` : ''}
+        ${notes}
+        ${n.text && !isEvidence ? `<h4>Content</h4>${md(n.text)}` : ''}
         <h4>Record</h4><details><summary class="kn-small kn-muted">JSON-LD</summary><pre>${esc(JSON.stringify(n.raw, null, 1))}</pre></details>`;
       el.hidden = false;
       el.scrollTop = 0;
@@ -684,6 +759,7 @@
         return;
       }
       state.data[view] = d;
+      if (d.types) state.types = d.types;
       RENDER[view]();
       if (after) after();
     }).catch((err) => {
@@ -718,6 +794,7 @@
       const i = t.dataset.knAct.indexOf(':');
       const act = i < 0 ? t.dataset.knAct : t.dataset.knAct.slice(0, i), arg = i < 0 ? '' : t.dataset.knAct.slice(i + 1);
       if (act === 'drawer-close') closeDrawer();
+      else if (act === 'more') { const open = t.previousElementSibling.classList.toggle('open'); t.textContent = open ? 'less' : 'more'; }
       else if (act === 'spec-mode') { state.specMode = arg; renderSpec(); }
       else if (act === 'cv-page') { state.cv.page = arg; state.cv.mode = null; renderCanvas(); }
       else if (act === 'cv-mode') { state.cv.mode = arg; renderCanvas(); }

@@ -185,3 +185,70 @@ def test_routes_serve_the_views(ws: Path, tmp_path: Path) -> None:
     node = client.get("/api/mira/node", params={"id": "ex:solid"}).json()["node"]
     assert node["tier"]["tier"] == "solid" and node["url"] == "https://example.org/n/solid"
     assert client.get("/api/mira/node", params={"id": "ex:nope"}).status_code == 404
+
+
+# -- node grammar, overlays and evidence context -------------------------------
+
+GRAMMAR = {"nodeTypes": [
+    {"id": "EvdType", "name": "Evidence", "abbr": "EVD", "color": "#fb1313", "mira": "Evidence"},
+    {"id": "ResType", "name": "Result", "abbr": "RES", "color": "#d92020", "mira": "Evidence"},
+    {"id": "ClaimType", "name": "Claim", "abbr": "CLM", "color": "#7da13e", "mira": "Claim"},
+    {"id": "QueType", "name": "Question", "abbr": "QUE", "color": "#ecc609", "mira": "Question"},
+    {"id": "IssType", "name": "Issue", "abbr": "REQ", "color": "#006eff", "mira": "Request"},
+]}
+
+
+@pytest.fixture
+def ws_grounded(ws: Path) -> Path:
+    root = ws / "mira"
+    (root / "grammar.json").write_text(json.dumps(GRAMMAR))
+    (root / "graph" / "imported" / "demo-grounding.jsonld").write_text(json.dumps({"@context": CTX, "@graph": [
+        {"@id": "ex:e1", "title": "IGNORED: the base graph's title wins", "observationBase": ["wb:fig/abc"],
+         "wb:statement": "it measured **39 nm**", "wb:takeHome": "use 39 nm", "wb:methodFromStatement": "By AFM",
+         "wb:grounding": [{"wb:ref": "Fig. 2C", "wb:text": "the panel", "wb:status": "figure", "wb:figure": ["wb:fig/abc"]}],
+         "wb:caveat": ["measured in air"]},
+        {"@id": "ex:e2", "wb:grounding": [{"wb:text": "paywalled", "wb:status": "not obtainable"}]},
+        {"@id": "wb:fig/abc", "@type": "schema:ImageObject", "schema:name": "Fig. 2C"},
+    ]}))
+    (root / "assets").mkdir()
+    (root / "assets" / "remote.json").write_text(json.dumps({"wb:fig/abc": "https://files.example/abc.png"}))
+    return ws
+
+
+def test_overlay_adds_statements_without_replacing_the_record(ws_grounded: Path) -> None:
+    store = ms.load_store(ws_grounded)
+    assert list(store.graphs)[:2] == ["imported/demo", "imported/demo-grounding"]   # base before its overlay
+    e1 = store.nodes["ex:e1"]
+    assert e1["title"] == "EVD - one" and e1["wb:takeHome"] == "use 39 nm"
+    assert store.graph_of["ex:e1"] == "imported/demo"
+
+
+def test_node_type_follows_the_graph_grammar(ws_grounded: Path) -> None:
+    store = ms.load_store(ws_grounded)
+    nt = lambda i: store.node_type(store.nodes[i])
+    assert nt("ex:solid") == "CLM"          # by platform type id
+    assert nt("ex:weak") == "CLM"           # "Claim candidate" → Claim, by label
+    assert nt("ex:e1") == "EVD" and nt("ex:req") == "REQ"   # by MIRA class
+    assert nt("ex:open") is None            # a decision is not a graph node type
+    assert nt("ex:rel1") is None
+    assert kv.build(ws_grounded, "graph")["types"]["CLM"] == {"name": "Claim", "color": "#7da13e"}
+
+
+def test_evidence_context_carries_the_data_artifact(ws_grounded: Path) -> None:
+    store = ms.load_store(ws_grounded)
+    ctx = kv.node_view(store, "ex:e1")["context"]
+    assert ctx["figures"] == [{"id": "wb:fig/abc", "ref": "Fig. 2C", "caption": None, "path": None,
+                               "url": "https://files.example/abc.png", "cached": False}]
+    assert (ctx["fig_ref"], ctx["status"], ctx["take_home"]) == ("Fig. 2C", "figure", "use 39 nm")
+    assert ctx["method"] == "By AFM" and ctx["method_from_statement"] is True
+    assert ctx["caveats"] == ["measured in air"]
+    assert kv.node_view(store, "ex:e1")["cited_by"] == ["Relaxation time"]   # a readout's comparator
+    # a cached copy under assets/figures/ takes precedence over the remote URL
+    fdir = ws_grounded / "mira" / "assets" / "figures"
+    fdir.mkdir()
+    (fdir / "abc.png").write_bytes(b"png")
+    fig = kv.node_view(ms.load_store(ws_grounded), "ex:e1")["context"]["figures"][0]
+    assert fig["path"] == "mira/assets/figures/abc.png" and fig["url"] is None and fig["cached"] is True
+    # evidence with no figure says why
+    row = next(e for e in kv.build(ws_grounded, "graph")["evidence"] if e["id"] == "ex:e2")
+    assert row["figure"] is None and row["grounding_status"] == "not obtainable"

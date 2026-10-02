@@ -75,6 +75,60 @@ class Store:
     relations: list[Relation] = field(default_factory=list)
     context: list = field(default_factory=list)
     prefixes: dict[str, str] = field(default_factory=dict)
+    grammar: dict = field(default_factory=dict)
+
+    # -- node grammar (the source graph's own node types and colours) --------
+    def node_types(self) -> dict[str, dict]:
+        """abbr → {name, color, mira}, from ``mira/grammar.json``."""
+        out = {t["abbr"]: t for t in self.grammar.get("nodeTypes", [])}
+        out.update({t["abbr"]: t for t in self.grammar.get("boardKinds", [])})
+        return out
+
+    def node_type(self, rec: dict) -> Optional[str]:
+        """The graph node type of a record, as its abbreviation (EVD, CLM, RES, ...).
+
+        Resolution order: an explicit ``wb:nodeType``; the platform type id; the
+        platform type's label (so "Claim candidate" is a Claim); the MIRA class.
+        None for records that are not graph nodes (decisions, outline items).
+        """
+        types = self.grammar.get("nodeTypes", [])
+        if not types or _is_relation(rec):
+            return None
+        by_abbr = {t["abbr"]: t for t in self.node_types().values()}
+        if rec.get("wb:nodeType") in by_abbr:
+            return rec["wb:nodeType"]
+        ts = types_of(rec)
+        if any(t.startswith("spec:") for t in ts):
+            return None
+        by_id = {t["id"]: t["abbr"] for t in types}
+        for t in ts:
+            if t.split(":", 1)[-1] in by_id:
+                return by_id[t.split(":", 1)[-1]]
+        pt = self.platform_type(rec)
+        if pt:
+            label = str(pt["label"]).lower()
+            for t in sorted(types, key=lambda t: -len(t["name"])):
+                if label.startswith(t["name"].lower()):
+                    return t["abbr"]
+        cls = self.mira_class(rec)
+        for t in types:                      # first grammar type of that MIRA class
+            if t.get("mira") == cls:
+                return t["abbr"]
+        return None
+
+    def figure(self, fig_id: str) -> Optional[dict]:
+        """A figure record resolved to something a browser can load: a file under
+        ``mira/assets/figures/`` when it has been cached, else its remote URL."""
+        rec = self.nodes.get(fig_id) or {}
+        name = fig_id.rsplit("/", 1)[-1]
+        fdir = self.root / "assets" / "figures"
+        local = next(iter(sorted(fdir.glob(name + ".*"))), None) if fdir.is_dir() else None
+        remote = read_json(self.root / "assets" / "remote.json", {}).get(fig_id)
+        if local is None and not remote:
+            return None
+        return {"id": fig_id, "ref": rec.get("schema:name"), "caption": rec.get("schema:caption"),
+                "path": str(local.relative_to(self.root.parent)) if local else None,
+                "url": None if local else remote, "cached": local is not None}
 
     # -- record typing -----------------------------------------------------
     def schemas(self) -> dict[str, dict]:
@@ -153,7 +207,7 @@ def _relation_kind(rec: dict, nodes: dict[str, dict]) -> str:
 
 
 def _stated_by(rec: dict, graph: str) -> str:
-    if graph == "local":
+    if graph == "local" or graph.startswith("spaces/"):
         return "workbench"
     if any("ByStructure" in t for t in types_of(rec)):
         return "structure"
@@ -172,14 +226,19 @@ def load_store(ws: Path) -> Optional[Store]:
     files: list[tuple[str, Path]] = []
     imported = root / "graph" / "imported"
     if imported.is_dir():
-        files += [(f"imported/{p.stem}", p) for p in sorted(imported.glob("*.jsonld"))]
+        # by stem, so "<source>" loads before its overlay "<source>-grounding"
+        files += [(f"imported/{p.stem}", p)
+                  for p in sorted(imported.glob("*.jsonld"), key=lambda p: p.stem)]
     local = root / "graph" / "local.jsonld"
     if local.is_file():
         files.append(("local", local))
+    spaces = root / "graph" / "spaces"
+    if spaces.is_dir():
+        files += [(f"spaces/{p.stem}", p) for p in sorted(spaces.glob("*.jsonld"))]
     if not files:
         return None
 
-    store = Store(root=root)
+    store = Store(root=root, grammar=read_json(root / "grammar.json", {}))
     for name, path in files:
         ctx, records = _read_graph(path)
         store.context += [c for c in ctx if c not in store.context]
@@ -192,8 +251,14 @@ def load_store(ws: Path) -> Optional[Store]:
             rid = rec.get("@id")
             if not isinstance(rid, str):
                 continue
-            store.nodes[rid] = rec
-            store.graph_of[rid] = name
+            if rid in store.nodes:
+                # The same subject described in a later graph (an overlay): its
+                # statements are added; the first graph's values win a conflict.
+                for key, value in rec.items():
+                    store.nodes[rid].setdefault(key, value)
+            else:
+                store.nodes[rid] = rec
+                store.graph_of[rid] = name
             kept += 1
         store.graphs[name] = kept
 
