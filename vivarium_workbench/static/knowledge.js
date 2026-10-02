@@ -802,7 +802,7 @@
   // context (take-home, method, where it sits in the paper, caveats).
   function evidenceCard(n) {
     const c = n.context, figs = c.figures || [];
-    const src = n.source ? stripPrefix(n.source.title) : null;
+    const src = n.source ? stripPrefix(n.source.title) : (n.raw && n.raw['wb:citekey']) || null;
     const where = [c.fig_ref, src, n.run ? 'run ' + n.run : null].filter(Boolean).join(' · ');
     const figure = figs.length
       ? figs.map((f) => `<a class="kn-evd-fig" href="${esc(figSrc(f))}" target="_blank" rel="noopener" title="Open the figure at full size">
