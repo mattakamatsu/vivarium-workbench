@@ -25,7 +25,7 @@ MIRA_CLASSES = (
 )
 #: MIRA relation predicates that appear as reified relation types.
 MIRA_RELATIONS = ("supports", "opposes", "addresses")
-TIERS = ("solid", "mixed", "weak", "untested", "contested")
+TIERS = ("solid", "mixed", "weak", "untested", "contested", "opposed")
 
 
 def mira_dir(ws: Path) -> Path:
@@ -275,7 +275,14 @@ def load_store(ws: Path) -> Optional[Store]:
 
 # -- support tier ------------------------------------------------------------
 
-def support_tier(store: Store, claim_id: str) -> dict:
+def _counts(store: Store, rel: Relation, accepted_only: bool) -> bool:
+    status = (store.nodes.get(rel.id) or {}).get("wb:candidateStatus")
+    if status == "rejected" or rel.graph.startswith("spaces/"):
+        return False                         # rejected, or still in someone's scratch space
+    return not (accepted_only and status == "candidate")
+
+
+def support_tier(store: Store, claim_id: str, accepted_only: bool = False) -> dict:
     """Ordinal support tier of a claim, from the relations that point at it.
 
     Rubric v0 (design §5.1) — counts only, no centrality weighting:
@@ -283,10 +290,15 @@ def support_tier(store: Store, claim_id: str) -> dict:
       weak       supported, but from at most one distinct source document
       solid      supported from two or more distinct source documents, unopposed
       mixed      opposed, with support more than twice the opposition
-      contested  opposed, and neither side dominant
+      contested  supported and opposed, and neither side dominant
+      opposed    opposed and not supported at all
+
+    ``accepted_only`` leaves out relations that are still candidates in the
+    local graph, so a tier can be read with and without what agents proposed.
     """
-    supports = [r for r in store.rel_in(claim_id) if r.kind == "supports"]
-    opposes = [r for r in store.rel_in(claim_id) if r.kind == "opposes"]
+    incoming = [r for r in store.rel_in(claim_id) if _counts(store, r, accepted_only)]
+    supports = [r for r in incoming if r.kind == "supports"]
+    opposes = [r for r in incoming if r.kind == "opposes"]
     sources = set()
     for r in supports:
         rec = store.nodes.get(r.source) or {}
@@ -295,6 +307,8 @@ def support_tier(store: Store, claim_id: str) -> dict:
             sources.add(src)
     if not supports and not opposes:
         tier = "untested"
+    elif opposes and not supports:
+        tier = "opposed"
     elif opposes:
         tier = "mixed" if len(supports) > 2 * len(opposes) else "contested"
     elif len(sources) >= 2:

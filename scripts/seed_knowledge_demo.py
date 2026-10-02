@@ -4,7 +4,8 @@
 Assembles, from files kept outside this repository:
   * a MIRA JSON-LD export of a model specification  → graph/imported/<source>.jsonld
   * a demo directory holding
-      local-records.jsonld          → graph/local.jsonld   (workbench-written records)
+      local-records.jsonld          → graph/local.jsonld   (accounts and other records the
+                                      local graph starts with; results arrive through the API)
       bindings.yaml                 → bindings.yaml
       tx.jsonl                      → tx.jsonl
       canvas-<board>.json           → canvas/<board>.json  (a board read as structure)
@@ -70,6 +71,10 @@ def main() -> int:
     ap.add_argument("--source", default="aics-lumenoids")
     ap.add_argument("--backdrop", action="append", default=[])
     ap.add_argument("--tldraw", type=Path)
+    ap.add_argument("--asset", action="append", default=[], type=Path,
+                    help="a file to copy into mira/assets/ (e.g. a chart a result will cite)")
+    ap.add_argument("--keep-writes", action="store_true",
+                    help="keep graph/local.jsonld, graph/spaces/ and the chained transactions")
     a = ap.parse_args()
 
     ws = a.workspace.expanduser().resolve()
@@ -85,7 +90,14 @@ def main() -> int:
     doc = json.loads(mirror.read_text())
     dataset = next((r for r in doc["@graph"] if r.get("@type") == "schema:Dataset"), {})
 
-    # 2. local graph; charts that live outside the workspace are copied in
+    for src in a.asset:
+        shutil.copyfile(src.expanduser(), root / "assets" / src.name)
+
+    # 2. local graph; charts that live outside the workspace are copied in.
+    #    A reseed starts the writable side over unless --keep-writes is given.
+    kept_tx = [t for t in mira_store.read_jsonl(root / "tx.jsonl") if t.get("id")] if a.keep_writes else []
+    if not a.keep_writes and (root / "graph" / "spaces").is_dir():
+        shutil.rmtree(root / "graph" / "spaces")
     local = json.loads((demo / "local-records.jsonld").read_text())
     for rec in local["@graph"]:
         chart = rec.get("wb:chart")
@@ -98,11 +110,15 @@ def main() -> int:
             else:
                 print(f"WARN chart not found, dropped: {chart}")
                 rec.pop("wb:chart")
-    (root / "graph" / "local.jsonld").write_text(json.dumps(local, ensure_ascii=False, indent=1))
+    if not (a.keep_writes and (root / "graph" / "local.jsonld").is_file()):
+        (root / "graph" / "local.jsonld").write_text(json.dumps(local, ensure_ascii=False, indent=1))
 
     # 3. side files
     shutil.copyfile(demo / "bindings.yaml", root / "bindings.yaml")
     shutil.copyfile(demo / "tx.jsonl", root / "tx.jsonl")
+    with (root / "tx.jsonl").open("a") as f:
+        for t in kept_tx:
+            f.write(json.dumps(t, ensure_ascii=False) + "\n")
     if (demo / "grammar.json").is_file():
         shutil.copyfile(demo / "grammar.json", root / "grammar.json")
     if (demo / "grounding.jsonld").is_file():

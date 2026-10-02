@@ -12,24 +12,37 @@ from pathlib import Path
 from typing import Any, Optional
 
 from vivarium_workbench.lib import mira_store as ms
+from vivarium_workbench.lib import mira_writes as mw
 from vivarium_workbench.lib.mira_store import Store, as_list, types_of
 
-#: What the write routes would be. Listed on the MIRA store page; none exist yet.
+#: The store's API surface, as listed on the MIRA store page.
 API_SURFACE = [
     {"method": "GET", "route": "/api/mira/summary", "who": "all", "live": True,
      "does": "counts, named graphs, pins, validation, transactions"},
     {"method": "GET", "route": "/api/mira/nodes", "who": "all", "live": True,
-     "does": "list records by class or text"},
+     "does": "list records by kind, graph or text"},
     {"method": "GET", "route": "/api/mira/node?id=", "who": "all", "live": True,
-     "does": "one record with its relations and bindings"},
-    {"method": "POST", "route": "/api/mira/propose", "who": "agents, people", "live": False,
-     "does": "validate a batch, write it as candidates, log a transaction"},
-    {"method": "POST", "route": "/api/mira/promote", "who": "people only", "live": False,
-     "does": "candidate → accepted or rejected"},
+     "does": "one record with its relations, bindings and evidence context"},
+    {"method": "GET", "route": "/api/dg/types", "who": "all", "live": True,
+     "does": "the graph's grammar: node types, colours, relation types"},
+    {"method": "GET", "route": "/api/dg/search?q=&type=&space=", "who": "all", "live": True,
+     "does": "find discourse nodes across the mirror, the board, the shared graph and scratch spaces"},
+    {"method": "GET", "route": "/api/dg/log?since=", "who": "all", "live": True,
+     "does": "transactions after a given one: what changed since an agent last read"},
+    {"method": "POST", "route": "/api/dg/write", "who": "agents, people", "live": True,
+     "does": "write one node (type, text, what it bears on) into a scratch space or the shared graph"},
+    {"method": "POST", "route": "/api/mira/propose", "who": "agents, people", "live": True,
+     "does": "validate a batch of records and write it: candidates in the shared graph, or free in scratch"},
+    {"method": "POST", "route": "/api/mira/revise", "who": "the writer", "live": True,
+     "does": "change fields of a record you wrote (scratch, or your undecided candidate)"},
+    {"method": "POST", "route": "/api/mira/submit", "who": "agents, people", "live": True,
+     "does": "move records from your scratch space to the shared graph as candidates"},
+    {"method": "POST", "route": "/api/mira/promote", "who": "people only", "live": True,
+     "does": "accept or reject candidates in the shared graph"},
     {"method": "POST", "route": "/api/mira/pin", "who": "people, importer", "live": False,
      "does": "re-mirror a source graph or board at its current state"},
     {"method": "POST", "route": "/api/mira/push", "who": "people only", "live": False,
-     "does": "write promoted candidates back to the source graph"},
+     "does": "write accepted candidates back to the source graph"},
 ]
 
 
@@ -162,6 +175,91 @@ def _pin(root: Path) -> dict:
 
 # -- Graph page ----------------------------------------------------------------
 
+def _queue_item(store: Store, nid: str, rec: dict) -> dict:
+    """A candidate in the shared local graph, as the write-back queue shows it."""
+    decider = rec.get("wb:decidedBy")
+    return {
+        "id": nid, "title": store.title(nid), "ntype": store.node_type(rec), "class": store.mira_class(rec),
+        "candidate_status": rec.get("wb:candidateStatus"),
+        "bears_on": [{"kind": r.kind, "node": _ref(store, r.destination)} for r in store.rel_out(nid)],
+        "target": _ref(store, rec.get("request_target")),
+        "figure": (_figures(store, rec) or [None])[0],
+        "chart": rec.get("wb:chart"),
+        "study": _ref(store, rec.get("observationOriginActivity")),
+        "workbench_study": rec.get("wb:study"), "run": rec.get("wb:run"),
+        "writer": _writer(store, rec), "created": rec.get("created"),
+        "decided_by": store.title(str(decider)) if decider else None,
+        "decided_on": rec.get("wb:decidedOn"), "reason": rec.get("wb:decisionReason"),
+        "text": _text(rec), "demo": bool(rec.get("wb:demo")),
+    }
+
+
+def spaces_view(store: Store, ws: Optional[Path] = None) -> dict:
+    """The local discourse graph by space: mirrors, the board, the shared graph,
+    and each account's scratch space, with what is in the writable ones."""
+    def rows(graph: str) -> list[dict]:
+        out = []
+        for nid, rec in store.nodes.items():
+            if store.graph_of[nid] != graph or ms._is_relation(rec):
+                continue
+            if store.mira_class(rec) not in ("Claim", "Evidence", "Question", "Request"):
+                continue
+            out.append({"id": nid, "title": store.title(nid), "ntype": store.node_type(rec),
+                        "status": rec.get("wb:candidateStatus") or ("draft" if graph.startswith("spaces/") else None),
+                        "writer": _writer(store, rec), "created": rec.get("created"),
+                        "modified": rec.get("modified"),
+                        "bears_on": [{"kind": r.kind, "node": _ref(store, r.destination)} for r in store.rel_out(nid)]})
+        return sorted(out, key=lambda r: r.get("created") or "", reverse=True)
+
+    spaces = []
+    for name, count in store.graphs.items():
+        if name.startswith("spaces/"):
+            kind, note = "scratch", "one account's working space: free writes and revisions, no gate"
+        elif name == "local":
+            kind, note = "shared", "candidates wait here for a person; accepted ones can be pushed upstream"
+        elif name.startswith("imported/board-"):
+            kind, note = "board", "node boxes read from a tldraw board; not yet in the upstream graph"
+        else:
+            kind, note = "mirror", "a pinned copy of an upstream graph; never written here"
+        spaces.append({"name": name, "kind": kind, "note": note, "records": count,
+                       "owner": name.split("/", 1)[1] if kind == "scratch" else None,
+                       "nodes": rows(name) if kind in ("scratch", "shared") else []})
+    order = {"scratch": 0, "shared": 1, "board": 2, "mirror": 3}
+    spaces.sort(key=lambda sp: (order[sp["kind"]], sp["name"]))
+    return {"view": "spaces", "available": True, "types": _types(store), "spaces": spaces,
+            "head": mw.head(store.root), "chain": mw.verify_chain(store.root),
+            "me": mw.local_person(ws) if ws else None,
+            "recent": [t for t in reversed(mw.tx_rows(store.root)) if t.get("id")][:12]}
+
+
+def search_view(store: Store, q: Optional[str] = None, ntype: Optional[str] = None,
+                space: Optional[str] = None, limit: int = 50) -> dict:
+    """Discourse nodes matching every word of *q*, optionally of one type and in
+    one space (a graph name, or ``shared`` / ``scratch`` / ``upstream``)."""
+    words = (q or "").lower().split()
+    out = []
+    for nid, rec in store.nodes.items():
+        abbr = store.node_type(rec)
+        if abbr is None or ms._is_relation(rec):
+            continue
+        graph = store.graph_of[nid]
+        if ntype and abbr != ntype.upper():
+            continue
+        if space and not (graph == space or (space == "shared" and graph == "local")
+                          or (space == "scratch" and graph.startswith("spaces/"))
+                          or (space == "upstream" and graph.startswith("imported/"))):
+            continue
+        hay = (store.title(nid) + " " + _text(rec)).lower()
+        if all(w in hay for w in words):
+            row = {"id": nid, "type": abbr, "title": store.title(nid), "space": graph,
+                   "status": rec.get("wb:candidateStatus"), "candidate": store.is_candidate(rec)}
+            if store.mira_class(rec) == "Claim" and not _is_decision(rec):
+                row["tier"] = ms.support_tier(store, nid)["tier"]
+            out.append(row)
+    return {"total": len(out), "nodes": out[:limit]}
+
+
+
 def graph_view(store: Store) -> dict:
     bindings = ms.read_bindings(store.root)
     grounded = _input_index(store, bindings)
@@ -170,8 +268,15 @@ def graph_view(store: Store) -> dict:
     claims, evidence, questions, backlog, queue = [], [], [], [], []
     for nid, rec in store.nodes.items():
         cls = store.mira_class(rec)
-        if cls is None or ms._is_relation(rec):
+        if cls is None or ms._is_relation(rec) or cls not in ("Claim", "Evidence", "Question", "Request"):
             continue
+        graph = store.graph_of[nid]
+        if graph.startswith("spaces/"):
+            continue                         # someone's scratch space; see spaces_view
+        if graph == "local" and rec.get("wb:candidateStatus"):
+            queue.append(_queue_item(store, nid, rec))
+            if rec.get("wb:candidateStatus") != "accepted":
+                continue                     # undecided or rejected: not part of the graph yet
         base = {
             "id": nid, "title": store.title(nid), "ntype": store.node_type(rec),
             "platform": (store.platform_type(rec) or {}).get("label"),
@@ -193,18 +298,7 @@ def graph_view(store: Store) -> dict:
                    "source": _ref(store, rec.get("sourceDocument")),
                    "bears_on": [{"kind": r.kind, "node": _ref(store, r.destination)}
                                 for r in store.rel_out(nid)]}
-            if store.graph_of[nid].startswith("spaces/"):
-                continue                     # an agent's scratch space; see spaces_view
-            if store.graph_of[nid] == "local":
-                queue.append({**row,
-                              "study": _ref(store, rec.get("observationOriginActivity")),
-                              "run": rec.get("wb:run"), "chart": rec.get("wb:chart"),
-                              "workbench_study": rec.get("wb:study"),
-                              "candidate_status": rec.get("wb:candidateStatus"),
-                              "writer": _writer(store, rec), "created": rec.get("created"),
-                              "text": _text(rec), "demo": bool(rec.get("wb:demo")),
-                              "pushed_as": rec.get("wb:pushedAs")})
-            else:
+            if store.graph_of[nid] != "local":
                 evidence.append(row)
         elif cls == "Question" and not _is_decision(rec):
             questions.append({**base, "informed_by": len(store.rel_in(nid))})
@@ -215,7 +309,7 @@ def graph_view(store: Store) -> dict:
             backlog.append({**base, "target": _ref(store, rec.get("request_target")),
                             "blocks": blocks, "issue_type": rec.get("attr_Issue_type")})
 
-    tier_rank = {t: i for i, t in enumerate(("contested", "untested", "weak", "mixed", "solid"))}
+    tier_rank = {t: i for i, t in enumerate(("contested", "opposed", "untested", "weak", "mixed", "solid"))}
     claims.sort(key=lambda c: (tier_rank[c["tier"]], -len(c["inputs"]), c["title"]))
     backlog.sort(key=lambda r: (-len(r["blocks"]), r["target"] is None, r["title"]))
     queue.sort(key=lambda q: q.get("created") or "", reverse=True)
@@ -418,7 +512,7 @@ def lint(view: dict, study_tests: Optional[list[dict]] = None) -> list[dict]:
             if g.get("missing"):
                 add("L9", "warning", i["name"],
                     f"grounded in `{g['id']}`, which is outside the pinned store")
-            if g.get("tier") in ("weak", "untested", "contested"):
+            if g.get("tier") in ("weak", "untested", "contested", "opposed"):
                 add("L7", "warning", i["name"], f"rests on a {g['tier']} claim: {g['title'][:90]}")
         if any(c["open"] for c in i["open_choices"]):
             nums = ", ".join(str(c["number"]) for c in i["open_choices"] if c["open"])
@@ -556,6 +650,13 @@ def _record_kind(store: Store, rec: dict) -> str:
     return "other"
 
 
+def _tx_newest_first(root: Path) -> list[dict]:
+    """Chained rows in chain (append) order, hand-staged rows before them by time."""
+    rows = ms.read_jsonl(root / "tx.jsonl")
+    legacy = sorted((r for r in rows if not r.get("id")), key=lambda r: r.get("ts") or "")
+    return list(reversed(legacy + [r for r in rows if r.get("id")]))
+
+
 def store_view(store: Store) -> dict:
     by_class: dict[str, int] = {}
     written: dict[str, int] = {}
@@ -587,8 +688,8 @@ def store_view(store: Store) -> dict:
                    for n, c in store.graphs.items()],
         "accounts": accounts,
         "validation": ms.read_json(store.root / "validation.json", None),
-        "tx": sorted(ms.read_jsonl(store.root / "tx.jsonl"),
-                     key=lambda t: t.get("ts") or "", reverse=True),
+        "tx": _tx_newest_first(store.root),
+        "chain": mw.verify_chain(store.root),
         "api": API_SURFACE,
     }
 
@@ -674,6 +775,19 @@ def build(ws: Path, view: str, **kw: Any) -> dict:
         return canvas_view(store, kw.get("board"))
     if view == "store":
         return store_view(store)
+    if view == "spaces":
+        return spaces_view(store, Path(ws))
+    if view == "search":
+        return {"available": True, **search_view(store, kw.get("q"), kw.get("ntype"), kw.get("space"))}
+    if view == "types":
+        return {"available": True, "grammar": store.grammar}
+    if view == "log":
+        rows = [t for t in mw.tx_rows(store.root) if t.get("id")]
+        since = kw.get("since")
+        if since:
+            ids = [t["id"] for t in rows]
+            rows = rows[ids.index(since) + 1:] if since in ids else rows
+        return {"available": True, "head": mw.head(store.root), "transactions": rows}
     if view == "nodes":
         return {"available": True, **nodes_view(store, kw.get("cls"), kw.get("q"), kw.get("graph"))}
     if view == "node":

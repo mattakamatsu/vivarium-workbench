@@ -89,6 +89,7 @@ from vivarium_workbench.lib import composite_state_views as _composite_state_vie
 from vivarium_workbench.lib import analysis_viewers as _analysis_viewers
 from vivarium_workbench.lib import data_sources as _data_sources
 from vivarium_workbench.lib import knowledge_views as _knowledge_views
+from vivarium_workbench.lib import mira_writes as _mira_writes
 from vivarium_workbench.lib import download_views as _download_views
 from vivarium_workbench.lib import analysis_outputs as _analysis_outputs
 from vivarium_workbench.lib import simulations_index as _simulations_index
@@ -2705,10 +2706,13 @@ def create_app() -> FastAPI:
         return InputsPayload.model_validate(body)
 
     # -----------------------------------------------------------------------
-    # Knowledge layer (MOCKUP): read-only projections of the workspace MIRA
-    # store under mira/. No write routes exist; propose / promote / pin / push
-    # are designed in docs/superpowers/specs/2026-10-02-knowledge-layer-design.md.
-    # Every route returns HTTP 200 with ``available: false`` when the workspace
+    # Knowledge layer (MOCKUP): the workspace MIRA store under mira/ and its
+    # local discourse graph. Read routes project the store; write routes
+    # (propose / submit / revise / promote, and /api/dg/write) go through
+    # lib/mira_writes.py, which validates a whole batch and logs one
+    # transaction. pin and push (talking to the upstream graph) are designed in
+    # docs/superpowers/specs/2026-10-02-knowledge-layer-design.md and not built.
+    # Read routes return HTTP 200 with ``available: false`` when the workspace
     # has no store.
     # -----------------------------------------------------------------------
     @app.get("/api/knowledge/graph", tags=["Knowledge layer (mockup)"],
@@ -2744,6 +2748,58 @@ def create_app() -> FastAPI:
     def mira_node(id: str, ws: Path = Depends(get_workspace)) -> JSONResponse:  # noqa: A002
         body = _knowledge_views.build(ws, "node", node_id=id)
         return JSONResponse(body, status_code=200 if body.get("node") or not body.get("available") else 404)
+
+    @app.get("/api/knowledge/spaces", tags=["Knowledge layer (mockup)"],
+             summary="The local discourse graph by space: mirrors, board, shared graph, scratch spaces")
+    def knowledge_spaces(ws: Path = Depends(get_workspace)) -> JSONResponse:
+        return JSONResponse(_knowledge_views.build(ws, "spaces"))
+
+    @app.get("/api/dg/types", tags=["Knowledge layer (mockup)"],
+             summary="Local discourse graph: node types, colours and relation types")
+    def dg_types(ws: Path = Depends(get_workspace)) -> JSONResponse:
+        return JSONResponse(_knowledge_views.build(ws, "types"))
+
+    @app.get("/api/dg/search", tags=["Knowledge layer (mockup)"],
+             summary="Local discourse graph: find nodes by words, type and space")
+    def dg_search(q: Optional[str] = None, type: Optional[str] = None,  # noqa: A002
+                  space: Optional[str] = None, ws: Path = Depends(get_workspace)) -> JSONResponse:
+        return JSONResponse(_knowledge_views.build(ws, "search", q=q, ntype=type, space=space))
+
+    @app.get("/api/dg/log", tags=["Knowledge layer (mockup)"],
+             summary="Local discourse graph: transactions after a given one")
+    def dg_log(since: Optional[str] = None, ws: Path = Depends(get_workspace)) -> JSONResponse:
+        return JSONResponse(_knowledge_views.build(ws, "log", since=since))
+
+    def _mira_write(fn, ws: Path, body: dict) -> JSONResponse:
+        try:
+            return JSONResponse(fn(ws, dict(body or {})))
+        except _mira_writes.Refused as refusal:
+            return JSONResponse(refusal.payload, status_code=refusal.status)
+
+    @app.post("/api/mira/propose", tags=["Knowledge layer (mockup)"],
+              summary="Validate a batch of MIRA records and write it to the shared graph (as candidates) or a scratch space")
+    def mira_propose(body: dict = Body(...), ws: Path = Depends(get_workspace)) -> JSONResponse:
+        return _mira_write(_mira_writes.propose, ws, body)
+
+    @app.post("/api/mira/submit", tags=["Knowledge layer (mockup)"],
+              summary="Move records from the actor's scratch space into the shared graph as candidates")
+    def mira_submit(body: dict = Body(...), ws: Path = Depends(get_workspace)) -> JSONResponse:
+        return _mira_write(_mira_writes.submit, ws, body)
+
+    @app.post("/api/mira/revise", tags=["Knowledge layer (mockup)"],
+              summary="Change fields of a record the actor wrote")
+    def mira_revise(body: dict = Body(...), ws: Path = Depends(get_workspace)) -> JSONResponse:
+        return _mira_write(_mira_writes.revise, ws, body)
+
+    @app.post("/api/mira/promote", tags=["Knowledge layer (mockup)"],
+              summary="A person accepts or rejects candidates in the shared graph")
+    def mira_promote(body: dict = Body(...), ws: Path = Depends(get_workspace)) -> JSONResponse:
+        return _mira_write(_mira_writes.promote, ws, body)
+
+    @app.post("/api/dg/write", tags=["Knowledge layer (mockup)"],
+              summary="Write one discourse node (type, text, what it bears on) into a scratch space or the shared graph")
+    def dg_write(body: dict = Body(...), ws: Path = Depends(get_workspace)) -> JSONResponse:
+        return _mira_write(_mira_writes.write_node, ws, body)
 
     @app.get(
         "/api/investigation/{slug}",

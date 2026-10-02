@@ -114,6 +114,15 @@ def test_relations_are_indexed_with_kind_and_origin(ws: Path) -> None:
     assert [(r.kind, r.stated_by) for r in local] == [("informs", "workbench")]
 
 
+def test_opposed_is_its_own_tier(ws: Path) -> None:
+    """Opposed and never supported is not 'contested' (which means a two-sided split)."""
+    root = ws / "mira" / "graph" / "imported" / "demo.jsonld"
+    doc = json.loads(root.read_text())
+    doc["@graph"].append(_rel(99, "opposes", "ex:e1", "ex:bare"))
+    root.write_text(json.dumps(doc))
+    assert ms.support_tier(ms.load_store(ws), "ex:bare")["tier"] == "opposed"
+
+
 @pytest.mark.parametrize("claim, tier", [
     ("ex:bare", "untested"),      # nothing points at it
     ("ex:weak", "weak"),          # two evidence nodes, one source document
@@ -127,7 +136,7 @@ def test_support_tier_rubric(ws: Path, claim: str, tier: str) -> None:
 
 def test_graph_view_health_backlog_and_queue(ws: Path) -> None:
     g = kv.build(ws, "graph")
-    assert g["health"] == {"solid": 1, "mixed": 1, "weak": 1, "untested": 1, "contested": 1}
+    assert g["health"] == {"solid": 1, "mixed": 1, "weak": 1, "untested": 1, "contested": 1, "opposed": 0}
     assert g["claims"][0]["tier"] == "contested"          # worst first
     weak = next(c for c in g["claims"] if c["id"] == "ex:weak")
     assert weak["candidate"] is True and weak["inputs"] == ["Stiffness"]
@@ -346,3 +355,168 @@ def test_board_nodes_become_store_records(tmp_path: Path) -> None:
     assert "board:gap" not in by                            # gaps stay board-only shapes
     rel = by["board:rel-arrow"]
     assert (rel["source"], rel["destination"]) == ("roam:abcdefghi", "board:clm") and "supports" in rel["@type"]
+
+
+# -- the local discourse graph: writes ---------------------------------------------
+
+from vivarium_workbench.lib import mira_writes as mw  # noqa: E402
+
+RELATIONS = [
+    {"label": "Supports", "kind": "supports", "from": ["Evidence", "Result"], "to": ["Claim"]},
+    {"label": "Opposes", "kind": "opposes", "from": ["Evidence", "Result"], "to": ["Claim"]},
+    {"label": "Informs", "kind": "informs", "from": ["Evidence", "Result"], "to": ["Question"]},
+]
+BOT, BOT2, PAT = "wb:account/bot", "wb:account/bot2", "wb:account/pat"
+
+
+@pytest.fixture
+def ws_rw(ws_grounded: Path) -> Path:
+    root = ws_grounded / "mira"
+    (root / "grammar.json").write_text(json.dumps({**GRAMMAR, "relationTypes": RELATIONS}))
+    local = json.loads((root / "graph" / "local.jsonld").read_text())
+    local["@graph"] = [
+        {"@id": "wb:Informs", "@type": "RelationDef", "label": "Informs"},
+        {"@id": BOT, "@type": "UserAccount", "accountName": "bot"},
+        {"@id": "wb:agent/bot", "@type": "Agent", "name": "bot", "account": BOT, "wb:kind": "agent"},
+        {"@id": BOT2, "@type": "UserAccount", "accountName": "bot2"},
+        {"@id": "wb:agent/bot2", "@type": "Agent", "name": "bot2", "account": BOT2, "wb:kind": "agent"},
+        {"@id": PAT, "@type": "UserAccount", "accountName": "Pat"},
+        {"@id": "wb:agent/pat", "@type": "Agent", "name": "Pat", "account": PAT, "wb:kind": "person"},
+        {"@id": "wb:study/s1", "@type": ["Study"], "title": "study s1"},
+    ]
+    (root / "graph" / "local.jsonld").write_text(json.dumps(local))
+    return ws_grounded
+
+
+def _res(rid: str = "wb:res/r1", **kw) -> dict:
+    return {"actor": BOT, "space": "scratch", "type": "RES", "id": rid, "text": "tau was twice the published value",
+            "study": "wb:study/s1", "run": "run-7", "chart": "charts/tau.png", **kw}
+
+
+def _refused(fn, ws: Path, body: dict) -> mw.Refused:
+    with pytest.raises(mw.Refused) as e:
+        fn(ws, body)
+    return e.value
+
+
+def test_scratch_write_then_submit_then_accept(ws_rw: Path) -> None:
+    out = mw.write_node(ws_rw, _res(bears_on=[{"kind": "opposes", "to": "ex:solid"}]))
+    assert out["written"] == ["wb:res/r1", "wb:res/r1/rel1"] and out["warnings"] == []
+    store = ms.load_store(ws_rw)
+    rec = store.nodes["wb:res/r1"]
+    assert store.graph_of["wb:res/r1"] == "spaces/bot" and rec["wb:space"] == "scratch/bot"
+    assert rec["creator"] == BOT and rec["prov:wasGeneratedBy"] == f"wb:activity/{out['head']}"
+    assert "wb:candidateStatus" not in rec and rec["observationOriginActivity"] == "wb:study/s1"
+    # a draft in a scratch space does not touch the claim it points at, and is not in the queue
+    assert ms.support_tier(store, "ex:solid")["tier"] == "solid"
+    assert kv.graph_view(store)["queue"] == []
+    assert kv.spaces_view(store)["spaces"][0]["nodes"][0]["status"] == "draft"
+
+    mw.submit(ws_rw, {"actor": BOT, "ids": ["wb:res/r1"]})
+    store = ms.load_store(ws_rw)
+    assert store.graph_of["wb:res/r1"] == "local" and store.graph_of["wb:res/r1/rel1"] == "local"
+    assert store.nodes["wb:res/r1"]["wb:candidateStatus"] == "candidate"
+    assert [q["id"] for q in kv.graph_view(store)["queue"]] == ["wb:res/r1"]
+    # as a candidate it counts (2 for, 1 against: not more than twice, so contested),
+    # unless only accepted relations are asked for
+    assert ms.support_tier(store, "ex:solid")["tier"] == "contested"
+    assert ms.support_tier(store, "ex:solid", accepted_only=True)["tier"] == "solid"
+
+    assert _refused(mw.promote, ws_rw, {"actor": BOT, "ids": ["wb:res/r1"], "decision": "accept"}).status == 403
+    done = mw.promote(ws_rw, {"actor": PAT, "ids": ["wb:res/r1"], "decision": "accept"})
+    assert done["written"] == ["wb:res/r1", "wb:res/r1/rel1"]              # its relation is decided with it
+    store = ms.load_store(ws_rw)
+    assert store.nodes["wb:res/r1"]["wb:candidateStatus"] == "accepted"
+    assert store.nodes["wb:res/r1"]["wb:decidedBy"] == PAT
+    assert ms.support_tier(store, "ex:solid", accepted_only=True)["tier"] == "contested"
+    assert mw.verify_chain(ws_rw / "mira") == {"ok": True, "rows": 3, "head": done["head"]}
+
+
+def test_tier_rubric_with_one_opposition(ws_rw: Path) -> None:
+    # 2 supports and 1 opposition: not more than twice → contested
+    mw.write_node(ws_rw, _res(space="shared", bears_on=[{"kind": "opposes", "to": "ex:solid"}]))
+    store = ms.load_store(ws_rw)
+    assert ms.support_tier(store, "ex:solid")["tier"] == "contested"
+    # opposed only, never supported → its own tier
+    mw.write_node(ws_rw, _res("wb:res/r2", space="shared", bears_on=[{"kind": "opposes", "to": "ex:bare"}]))
+    assert ms.support_tier(ms.load_store(ws_rw), "ex:bare")["tier"] == "opposed"
+    # a rejected candidate stops counting
+    mw.promote(ws_rw, {"actor": PAT, "ids": ["wb:res/r2"], "decision": "reject", "reason": "wrong run"})
+    store = ms.load_store(ws_rw)
+    assert ms.support_tier(store, "ex:bare")["tier"] == "untested"
+    assert store.nodes["wb:res/r2"]["wb:decisionReason"] == "wrong run"
+
+
+def test_the_boundary_refuses_a_bad_batch_whole(ws_rw: Path) -> None:
+    # supports must run to a claim; this runs to a question
+    r = _refused(mw.write_node, ws_rw, _res(bears_on=[{"kind": "supports", "to": "ex:open"}]))
+    assert r.status == 422 and r.payload["errors"][0]["rule"] == "V5"
+    assert "wb:res/r1" not in ms.load_store(ws_rw).nodes                  # nothing of the batch was written
+    assert mw.tx_rows(ws_rw / "mira")[-1]["op"] == "refused"              # but the refusal is on the log
+    # informs to an open choice (a Question with no graph node type) is allowed
+    assert mw.write_node(ws_rw, _res(bears_on=[{"kind": "informs", "to": "ex:open"}]))["ok"]
+    # a result in the shared graph names its study and run
+    r = _refused(mw.write_node, ws_rw, {"actor": BOT, "space": "shared", "type": "RES", "id": "wb:res/bare", "text": "x"})
+    assert {e["rule"] for e in r.payload["errors"]} == {"V6"}
+    # ...but a scratch draft need not, yet; it is warned that a result needs its plot
+    out = mw.write_node(ws_rw, {"actor": BOT, "space": "scratch", "type": "RES", "id": "wb:res/bare", "text": "x"})
+    assert [w["rule"] for w in out["warnings"]] == ["W1"]
+    # unknown actor, taken id, dangling relation, stamped field
+    assert _refused(mw.write_node, ws_rw, _res("wb:res/z", actor="wb:account/nobody")).payload["errors"][0]["rule"] == "V2"
+    assert _refused(mw.write_node, ws_rw, _res("ex:solid")).payload["errors"][0]["rule"] == "V3"
+    bad = {"actor": BOT, "space": "scratch", "records": [
+        {"@id": "wb:rel/x", "@type": ["wb:Informs"], "source": "wb:res/nope", "destination": "ex:open"},
+        {"@id": "wb:n/y", "@type": ["Claim"], "wb:nodeType": "CLM", "title": "CLM - y", "creator": PAT}]}
+    assert {e["rule"] for e in _refused(mw.propose, ws_rw, bad).payload["errors"]} == {"V4", "V2"}
+
+
+def test_revise_is_for_the_writer_and_only_before_a_decision(ws_rw: Path) -> None:
+    mw.write_node(ws_rw, _res())
+    assert _refused(mw.revise, ws_rw, {"actor": BOT2, "id": "wb:res/r1", "set": {"wb:run": "run-8"}}).status == 422
+    assert _refused(mw.revise, ws_rw, {"actor": BOT, "id": "wb:res/r1", "set": {"@type": ["Claim"]}}).status == 422
+    assert _refused(mw.revise, ws_rw, {"actor": BOT, "id": "ex:solid", "set": {"title": "x"}}).status == 422
+    mw.revise(ws_rw, {"actor": BOT, "id": "wb:res/r1", "set": {"wb:run": "run-8"}})
+    rec = ms.load_store(ws_rw).nodes["wb:res/r1"]
+    assert rec["wb:run"] == "run-8" and rec["wb:revisedBy"] == BOT and "modified" in rec
+    mw.submit(ws_rw, {"actor": BOT, "ids": ["wb:res/r1"]})
+    mw.revise(ws_rw, {"actor": BOT, "id": "wb:res/r1", "set": {"wb:chart": "charts/tau2.png"}})   # still a candidate
+    mw.promote(ws_rw, {"actor": PAT, "ids": ["wb:res/r1"], "decision": "accept"})
+    assert _refused(mw.revise, ws_rw, {"actor": BOT, "id": "wb:res/r1", "set": {"wb:run": "run-9"}}).status == 422
+    assert _refused(mw.promote, ws_rw, {"actor": PAT, "ids": ["wb:res/r1"], "decision": "reject"}).status == 422
+
+
+def test_a_stale_writer_is_told_to_reread(ws_rw: Path) -> None:
+    first = mw.write_node(ws_rw, _res())["head"]
+    mw.write_node(ws_rw, _res("wb:res/r2", actor=BOT2))
+    r = _refused(mw.write_node, ws_rw, _res("wb:res/r3", expected_head=first))
+    assert r.status == 409 and r.payload["head"] == mw.head(ws_rw / "mira") != first
+    assert mw.write_node(ws_rw, _res("wb:res/r3", expected_head=r.payload["head"]))["ok"]
+    # tampering with a logged row breaks the chain
+    path = ws_rw / "mira" / "tx.jsonl"
+    rows = [json.loads(l) for l in path.read_text().splitlines()]
+    rows[0]["summary"] = "edited after the fact"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert mw.verify_chain(ws_rw / "mira")["ok"] is False
+
+
+def test_write_routes_and_the_agent_surface(ws_rw: Path) -> None:
+    app = create_app()
+    app.dependency_overrides[get_workspace] = lambda: ws_rw
+    client = TestClient(app)
+    assert client.post("/api/dg/write", json=_res(bears_on=[{"kind": "supports", "to": "ex:open"}])).status_code == 422
+    r = client.post("/api/dg/write", json=_res(bears_on=[{"kind": "informs", "to": "ex:open"}]))
+    assert r.status_code == 200 and r.json()["written"][0] == "wb:res/r1"
+    found = client.get("/api/dg/search", params={"q": "tau twice", "space": "scratch"}).json()
+    assert [n["id"] for n in found["nodes"]] == ["wb:res/r1"] and found["nodes"][0]["type"] == "RES"
+    assert client.get("/api/dg/search", params={"type": "CLM", "space": "upstream"}).json()["total"] == 5
+    assert client.post("/api/mira/submit", json={"actor": BOT, "ids": ["wb:res/r1"]}).status_code == 200
+    assert client.post("/api/mira/promote", json={"actor": BOT, "ids": ["wb:res/r1"], "decision": "accept"}).status_code == 403
+    assert client.post("/api/mira/promote", json={"actor": PAT, "ids": ["wb:res/r1"], "decision": "accept"}).status_code == 200
+    log = client.get("/api/dg/log").json()
+    # (a forbidden promote is turned away before anything is logged)
+    assert [t["op"] for t in log["transactions"]] == ["refused", "propose", "submit", "promote"]
+    since = client.get("/api/dg/log", params={"since": log["transactions"][1]["id"]}).json()
+    assert [t["op"] for t in since["transactions"]] == ["submit", "promote"]
+    spaces = client.get("/api/knowledge/spaces").json()
+    assert spaces["chain"]["ok"] and [s["kind"] for s in spaces["spaces"]][:2] == ["scratch", "shared"]
+    assert client.get("/api/dg/types").json()["grammar"]["relationTypes"][0]["kind"] == "supports"

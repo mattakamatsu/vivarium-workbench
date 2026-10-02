@@ -32,6 +32,7 @@ CONTEXT_URLS = {
 DEFECT_SH_IN = ("known MIRA defect", "relation slot carries a spurious sh:in, so no value can pass")
 DEFECT_ACTIVITY = ("known MIRA defect", "prov:Activity shape is closed and empty, so a Study cannot carry a title")
 DEFECT_ITEM = ("known MIRA defect", "closed Item shape omits po:contains and dgb:textRefersToNode")
+DEFECT_SAMEAS = ("known MIRA defect", "the context defines sameAs, but closed shapes reject owl:sameAs")
 DEFECT_DESCRIBES = ("known MIRA defect", "describesActivity rejected on a document that is also an Item")
 EXTENSION = "declared extension"
 UNEXPECTED = "unexpected"
@@ -56,6 +57,8 @@ def _bucket(shape: str, path: str, message: str, shape_has_in: bool,
         return DEFECT_ITEM
     if path == MIRA_NS + "describesActivity":
         return DEFECT_DESCRIBES
+    if path == "http://www.w3.org/2002/07/owl#sameAs":
+        return DEFECT_SAMEAS
     for prefix in extension_prefixes:
         if path.startswith(prefix):
             return (EXTENSION, f"local term under {prefix} on a closed MIRA shape")

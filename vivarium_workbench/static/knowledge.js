@@ -13,7 +13,7 @@
 
   const BASE = () => global.__BASE_PATH__ || '';
   const PAGES = { 'kn-graph': 'graph', 'kn-spec': 'spec', 'kn-canvas': 'canvas', 'kn-store': 'store' };
-  const TIERS = ['solid', 'mixed', 'weak', 'untested', 'contested'];
+  const TIERS = ['solid', 'mixed', 'weak', 'untested', 'contested', 'opposed'];
   const ABBR = { Question: 'QUE', Claim: 'CLM', Evidence: 'EVD', Request: 'REQ', SourceDocument: 'SRC',
                  Study: 'STUDY', Protocol: 'PROTOCOL', Result: 'RES', Decision: 'DECISION' };
 
@@ -31,6 +31,10 @@
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g,
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const api = (path) => fetch(BASE() + path).then((r) => r.json());
+  const apiPost = (path, body) => fetch(BASE() + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }).then((r) => r.json().then((data) => ({ status: r.status, data })));
+  const isImage = (path) => /\.(png|jpe?g|gif|webp|svg)$/i.test(String(path || ''));
   const asset = (path) => BASE() + '/' + String(path).split('/').map(encodeURIComponent).join('/');
   const when = (iso) => (iso ? String(iso).replace('T', ' ').replace(/(:\d\d)(\.\d+)?Z$/, '$1 UTC') : '—');
   const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -103,6 +107,9 @@
   const refLine = (ref, max) => (ref ? `${typeChip(ref.ntype || ref.class)} ${nodeA(ref, max)} ${tierChip(ref.tier)} ${candChip(ref.candidate)}` : '');
   const figSrc = (f) => (f ? (f.path ? asset(f.path) : f.url) : null);
 
+  // A block of text that starts clamped and opens on "more".
+  const clamp = (html) => `<div class="kn-more">${html}</div><a class="kn-more-toggle" data-kn-act="more">more</a>`;
+
   function toast(html) {
     document.querySelectorAll('.kn-toast').forEach((n) => n.remove());
     const el = document.createElement('div');
@@ -128,7 +135,7 @@
 
   function shell(view, title, sub, pinHtml, body) {
     return `<div class="kn-head"><div><h2>${esc(title)}</h2><p class="kn-sub">${sub}</p></div>${pinHtml || ''}</div>
-      <div class="kn-mockbar"><strong>Mockup.</strong> Reads the workspace MIRA store (<code>mira/</code>). Nothing here writes: buttons name the route they would call.</div>
+      <div class="kn-mockbar"><strong>Mockup.</strong> Reads and writes the workspace MIRA store (<code>mira/</code>), a local stand-in for a discourse-graph database. Nothing reaches the upstream graph: <em>Pull</em> and <em>Push</em> only name the route they would call.</div>
       ${body}`;
   }
 
@@ -163,14 +170,17 @@
         <div class="kn-health">${health}</div>
         <div class="kn-legend">${legend}</div>
         <details class="kn-small" style="margin-top:8px"><summary class="kn-muted">How a tier is computed (rubric v0)</summary>
-          <p class="kn-muted" style="margin:6px 0 0">Counts only. <b>untested</b>: nothing supports or opposes the claim.
-          <b>weak</b>: supported, but from one source document. <b>solid</b>: supported from two or more distinct source documents, nothing opposing.
-          <b>mixed</b>: opposed, with support more than twice the opposition. <b>contested</b>: opposed, neither side dominant; left for a person.
+          <p class="kn-muted" style="margin:6px 0 0">Counts only, checked in this order. <b>untested</b>: nothing supports or opposes the claim.
+          <b>opposed</b>: opposed and not supported at all; the evidence so far is against it.
+          <b>mixed</b>: opposed, with support more than twice the opposition. <b>contested</b>: supported and opposed, neither side dominant; a two-sided split for a person to adjudicate.
+          <b>solid</b>: supported from two or more distinct source documents, nothing opposing. <b>weak</b>: supported, but from one source document.
+          A relation still waiting as a candidate counts; one in a scratch space or rejected does not.
           Evidence centrality is not in the export yet, so nothing is weighted.</p></details>
       </div>
       ${tabs('graph', [['claims', 'Claims', n], ['evidence', 'Evidence', d.evidence.filter(inScope).length],
                        ['questions', 'Questions', d.questions.filter(inScope).length], ['backlog', 'Backlog', d.backlog.filter(inScope).length],
-                       ['queue', 'Write-back queue', d.queue.length]])}
+                       ['queue', 'Write-back queue', d.queue.filter((q) => q.candidate_status === 'candidate').length],
+                       ['local', 'Local graph', null]])}
       <div id="kn-graph-tab"></div>`;
     el.innerHTML = shell('graph', 'Graph',
       'The discourse graph as the model sees it: the claims it rests on, how well each is supported, what is still requested, and what the studies would send back.',
@@ -218,33 +228,99 @@
           <td class="kn-small">${r.target ? refLine(r.target, 60) : '<span class="kn-muted">no target named</span>'}</td>
           <td>${r.blocks.map((b) => chip('waiting', b)).join(' ') || '<span class="kn-muted">—</span>'}</td>
           <td class="kn-small kn-muted">${esc(r.issue_type || '')}</td></tr>`).join('')}</table></div>`;
+    } else if (t === 'queue') {
+      el.innerHTML = `<p class="kn-sub" style="margin-bottom:10px">Candidates in the shared local graph: results, requests and claims that agents or people submitted. A person accepts or rejects each one here; an accepted candidate can be pushed to the upstream graph as a candidate block. Formalizing it there stays a human act.</p>
+        <div class="kn-queue">${d.queue.map(queueItem).join('') || '<div class="kn-empty">Nothing submitted yet.</div>'}</div>`;
     } else {
-      el.innerHTML = `<p class="kn-sub" style="margin-bottom:10px">Results proposed by studies and imported runs. A person promotes a candidate; a promoted candidate can be pushed to the graph as a <code>#res-candidate</code> block. Formalizing it there stays a human act.</p>
-        <div class="kn-queue">${d.queue.map(queueItem).join('') || '<div class="kn-empty">Nothing proposed yet.</div>'}</div>`;
+      el.innerHTML = '<p class="kn-muted" style="font-style:italic">Loading…</p>';
+      api('/api/knowledge/spaces').then((sp) => { state.data.spaces = sp; renderSpaces(); });
     }
   }
 
+  // The local discourse graph by space: who is working where, and what is waiting.
+  function renderSpaces() {
+    const sp = state.data.spaces, el = document.getElementById('kn-graph-tab');
+    if (!el || state.tab.graph !== 'local') return;
+    const KIND = { scratch: 'info', shared: 'warning', board: 'outline', mirror: 'outline' };
+    const nodeRow = (n) => `<tr class="kn-row" data-kn-node="${esc(n.id)}">
+        <td>${typeChip(n.ntype)}</td>
+        <td>${inline(stripPrefix(n.title).replace(/ - @[^@]+$/, ''))}
+          ${n.bears_on.map((b) => `<div class="kn-small kn-muted">${esc(b.kind)} → ${nodeA(b.node, 70)}</div>`).join('')}</td>
+        <td>${chip(n.status === 'accepted' ? 'ok' : n.status === 'rejected' ? 'error' : n.status === 'candidate' ? 'warning' : 'outline', n.status || '')}</td>
+        <td class="kn-small kn-muted" style="white-space:nowrap">${esc(when(n.modified || n.created))}${n.modified ? ' · revised' : ''}</td></tr>`;
+    const card = (x) => `<div class="kn-card">
+        <h3>${x.kind === 'scratch' ? esc(x.owner) : x.kind === 'shared' ? 'Shared local graph' : esc(x.name.replace('imported/', ''))}
+          ${chip(KIND[x.kind], x.kind)} <span class="kn-count">· ${plural(x.records, 'record')}</span></h3>
+        <p class="kn-small kn-muted" style="margin:0 0 6px">${esc(x.note)} <code>mira/graph/${esc(x.name === 'local' ? 'local' : x.name)}.jsonld</code></p>
+        ${x.nodes.length ? `<div class="kn-scroll"><table>${x.nodes.map(nodeRow).join('')}</table></div>`
+          : (x.kind === 'scratch' || x.kind === 'shared' ? '<p class="kn-small kn-muted">No discourse nodes here yet.</p>' : '')}</div>`;
+    const flow = `<div class="kn-flow">
+        <div><b>Scratch</b><span>an agent drafts, reads the others, revises</span></div><i>submit →</i>
+        <div><b>Shared</b><span>candidates, validated at the boundary</span></div><i>a person accepts →</i>
+        <div><b>Accepted</b><span>counts in the local graph</span></div><i>push →</i>
+        <div><b>Upstream graph</b><span>as candidate blocks; not built yet</span></div></div>`;
+    const tx = sp.recent.map((t) => `<tr><td class="kn-small" style="white-space:nowrap">${esc(when(t.ts))}</td><td>${esc(t.actor_name || t.actor)}</td>
+        <td>${chip(t.op === 'refused' ? 'error' : t.op === 'promote' ? 'ok' : 'outline', t.op)}</td>
+        <td class="kn-small">${esc(t.summary)}</td><td class="kn-small"><code>${esc(t.id)}</code></td></tr>`).join('');
+    el.innerHTML = `
+      <p class="kn-sub" style="margin-bottom:10px">A discourse graph kept in this workspace, so agents and people can write and read freely without touching the upstream graph. Each account has a scratch space; what it submits waits in the shared graph for a person. You are <b>${esc(sp.me ? sp.me.name : 'unknown')}</b> here.</p>
+      ${flow}
+      <div class="kn-cols">${sp.spaces.filter((x) => x.kind === 'scratch' || x.kind === 'shared').map(card).join('')}</div>
+      <div class="kn-grid" style="margin-top:14px">${sp.spaces.filter((x) => x.kind === 'board' || x.kind === 'mirror').map(card).join('')}</div>
+      <div class="kn-card kn-scroll"><h3>Latest transactions <span class="kn-count">· chain ${sp.chain.ok ? 'verified' : 'BROKEN at ' + esc(sp.chain.broken_at)}, ${sp.chain.rows} rows, head <code>${esc(sp.head || 'none')}</code></span></h3>
+        <table><tr><th>When</th><th>Who</th><th>Did</th><th>What</th><th>Id</th></tr>${tx || '<tr><td colspan="5" class="kn-muted">No transactions through the API yet.</td></tr>'}</table></div>`;
+  }
+
   function queueItem(q) {
-    const rel = q.bears_on.length
-      ? q.bears_on.map((b) => `<div class="kn-qrel">proposed relation: ${chip('outline', b.kind)} ${refLine(b.node, 90)}</div>`).join('')
-      : `<div class="kn-qrel none">No relation proposed. It cannot be pushed until it names the claim or question it bears on.</div>`;
-    const from = q.workbench_study
-      ? `study <code>${esc(q.workbench_study)}</code> · run <code>${esc(q.run || '—')}</code>`
-      : `${nodeA(q.study, 60)} · ${esc(q.run || '')}`;
-    return `<div class="kn-card kn-qitem"><div>
-        <div class="kn-qmeta">${typeChip('RES')} ${chip('outline', q.candidate_status || 'candidate')} ${demoChip(q.demo)}
+    const isResult = q.ntype === 'RES';
+    const rels = q.bears_on.map((b) => `<div class="kn-qrel">proposed relation: ${chip('outline', b.kind)} ${refLine(b.node, 90)}</div>`).join('')
+      + (q.target ? `<div class="kn-qrel">would settle: ${refLine(q.target, 90)}</div>` : '');
+    const rel = rels || `<div class="kn-qrel none">No relation proposed. It cannot be pushed until it names the claim or question it bears on.</div>`;
+    const from = q.workbench_study ? `study <code>${esc(q.workbench_study)}</code> · run <code>${esc(q.run || '—')}</code>`
+      : q.study ? `${nodeA(q.study, 60)} · ${esc(q.run || '')}` : '';
+    const st = q.candidate_status;
+    const status = chip(st === 'accepted' ? 'ok' : st === 'rejected' ? 'error' : 'warning', st);
+    const decided = st !== 'candidate' ? `<div class="kn-small kn-muted">${esc(st)} by <b>${esc(q.decided_by || '')}</b> · ${esc(when(q.decided_on))}${q.reason ? ' · ' + esc(q.reason) : ''}</div>` : '';
+    const actions = st === 'candidate'
+      ? `<button class="kn-btn primary" data-kn-act="decide:accept:${esc(q.id)}">Accept</button>
+         <button class="kn-btn" data-kn-act="reject-ask:${esc(q.id)}">Reject</button>
+         <button class="kn-btn" disabled title="Accept it first">Push to graph</button>`
+      : st === 'accepted'
+        ? `<button class="kn-btn" data-kn-mock="POST /api/mira/push" data-kn-what="write this accepted candidate to the upstream graph as a candidate block, and record the uid it gets">Push to graph</button>` : '';
+    const chart = q.chart
+      ? (isImage(q.chart) ? `<a href="${asset(q.chart)}" target="_blank" rel="noopener"><img src="${asset(q.chart)}" alt="chart for this result" loading="lazy"></a>`
+        : `<div class="kn-empty kn-small"><a href="${asset(q.chart)}" target="_blank" rel="noopener">Open the chart</a><br>(not an image, so it is linked)</div>`)
+      : (isResult ? '<div class="kn-empty kn-small">No chart attached. A result candidate needs its plot.</div>' : '');
+    return `<div class="kn-card kn-qitem${chart ? '' : ' nochart'}"><div>
+        <div class="kn-qmeta">${typeChip(q.ntype || q.class)} ${status} ${demoChip(q.demo)}
           <span>proposed by <b>${esc(q.writer)}</b> · ${esc(when(q.created))}</span></div>
-        <h4><a class="kn-node" data-kn-node="${esc(q.id)}">${esc(stripPrefix(q.title))}</a></h4>
-        <div class="kn-small kn-muted">from ${from}</div>
+        <h4><a class="kn-node" data-kn-node="${esc(q.id)}">${inline(stripPrefix(q.title).replace(/ - @[^@]+$/, ''))}</a></h4>
+        ${from ? `<div class="kn-small kn-muted">from ${from}</div>` : ''}
         ${rel}
-        <div class="kn-small">${md(q.text)}</div>
-        <div class="kn-qactions">
-          <button class="kn-btn primary" data-kn-mock="POST /api/mira/promote" data-kn-what="accept this candidate locally, as a transaction by a human account">Promote</button>
-          <button class="kn-btn" data-kn-mock="POST /api/mira/promote" data-kn-what="reject this candidate, with a reason">Reject</button>
-          <button class="kn-btn" disabled title="Promote it first">Push to graph as #res-candidate</button>
-        </div></div>
-      <div class="kn-qchart">${q.chart ? `<a href="${asset(q.chart)}" target="_blank" rel="noopener"><img src="${asset(q.chart)}" alt="chart for this result" loading="lazy"></a>`
-        : '<div class="kn-empty kn-small">No chart attached. A result candidate needs its plot.</div>'}</div></div>`;
+        <div class="kn-small">${clamp(md(q.text))}</div>
+        ${decided}
+        <div class="kn-qactions">${actions}</div></div>
+      ${chart ? `<div class="kn-qchart">${chart}</div>` : ''}</div>`;
+  }
+
+  // Rejecting asks for a reason in the page (native dialogs are suppressed in embedded browsers).
+  function askReject(button, id) {
+    button.closest('.kn-qactions').innerHTML = `<input class="kn-reason" type="text" placeholder="Reason (kept with the record)" style="flex:1;min-width:200px">
+      <button class="kn-btn primary" data-kn-act="decide:reject:${esc(id)}">Confirm reject</button>
+      <button class="kn-btn" data-kn-tab="graph:queue">Cancel</button>`;
+  }
+
+  function decide(decision, id, button) {
+    const input = button && button.closest('.kn-qactions').querySelector('.kn-reason');
+    const reason = input ? input.value.trim() : '';
+    apiPost('/api/mira/promote', { ids: [id], decision, reason: reason || undefined }).then(({ status, data }) => {
+      if (status !== 200) {
+        toast(`Refused (${status}): ${esc(((data.errors || [])[0] || {}).message || data.message || data.reason || '')}`);
+        return;
+      }
+      toast(`${decision === 'accept' ? 'Accepted' : 'Rejected'}. Logged as transaction <code>${esc(data.head)}</code> by ${esc(data.tx.actor_name)}.`);
+      load('kn-graph');
+    });
   }
 
   // ---- Spec ------------------------------------------------------------------
@@ -397,7 +473,7 @@
 
   // ---- Canvas ----------------------------------------------------------------
   const BOARD_KIND = { ISS: 'REQ' };     // the offline board says ISS where the graph says REQ
-  const TIER_COLOR = { solid: '#15803d', mixed: '#0f766e', weak: '#b45309', untested: '#6b7280', contested: '#b91c1c' };
+  const TIER_COLOR = { solid: '#15803d', mixed: '#0f766e', weak: '#b45309', untested: '#6b7280', contested: '#b91c1c', opposed: '#6d28d9' };
   const FAINT = '#cbd5e1';
   const INVERSE = { supports: 'supported by', opposes: 'opposed by', informs: 'informed by', addresses: 'addressed by' };
 
@@ -648,15 +724,18 @@
           <td class="kn-small">${a.skill ? `<code>${esc(a.skill)}</code>` : '<span class="kn-muted">—</span>'}</td>
           <td class="kn-small">${esc(a.scope || (a.graph === 'local' ? '' : 'wrote in the source graph'))}</td>
           <td class="kn-num">${a.records}</td></tr>`).join('')}</table></div>
-      <div class="kn-card kn-scroll"><h3>Transactions <span class="kn-count">· append-only, newest first</span></h3><table>
+      <div class="kn-card kn-scroll"><h3>Transactions <span class="kn-count">· append-only, newest first · hash chain ${d.chain && d.chain.ok ? 'verified' : 'broken'} (${d.chain ? d.chain.rows : 0} chained rows)</span></h3><table>
         <tr><th>When</th><th>Who</th><th>Did</th><th>To</th><th>What</th><th>Validation</th></tr>
         ${d.tx.map((t) => `<tr><td class="kn-small" style="white-space:nowrap">${esc(when(t.ts))}</td>
-          <td>${esc(t.actor)}</td><td>${chip('outline', t.op)}</td><td class="kn-small"><code>${esc(t.target)}</code></td>
-          <td class="kn-small">${esc(t.summary)} ${demoChip(t.demo)}</td><td class="kn-small kn-muted">${esc(t.validation || '')}</td></tr>`).join('')}</table></div>
+          <td>${esc(t.actor_name || t.actor)}</td><td>${chip(t.op === 'refused' ? 'error' : 'outline', t.op)}</td><td class="kn-small"><code>${esc(t.target)}</code></td>
+          <td class="kn-small">${esc(t.summary)} ${t.activity && /stand-in/.test(t.activity.skill || '') ? chip('demo', 'scripted agent', 'written through the API by a script standing in for an agent') : ''}</td>
+          <td class="kn-small kn-muted">${t.validation && typeof t.validation === 'object'
+            ? (t.validation.errors ? chip('error', plural(t.validation.errors, 'error')) : 'passed') + (t.validation.warnings ? ' · ' + plural(t.validation.warnings, 'warning') : '')
+            : esc(t.validation || '')}</td></tr>`).join('')}</table></div>
       <div class="kn-card kn-scroll"><h3>API <span class="kn-count">· the only way in</span></h3><table>
         <tr><th>Route</th><th>Who</th><th>Does</th><th></th></tr>
         ${d.api.map((r) => `<tr><td><code>${esc(r.method)} ${esc(r.route)}</code></td><td class="kn-small">${esc(r.who)}</td>
-          <td class="kn-small">${esc(r.does)}</td><td>${r.live ? chip('ok', 'live') : chip('dashed', 'designed')}</td></tr>`).join('')}</table></div>
+          <td class="kn-small">${esc(r.does)}</td><td>${r.live ? chip('ok', 'live') : chip('dashed', 'designed, not built')}</td></tr>`).join('')}</table></div>
       <div class="kn-card"><h3>Records</h3>
         <div class="kn-filter">
           <select id="kn-store-cls"><option value="">every kind</option>${Object.keys(d.by_class).map((k) =>
@@ -707,9 +786,6 @@
     'text only': 'No figure: the value is stated in the text of the paper, not in a panel.',
     'panel not captured': 'No figure yet: the panel is named but was not captured.',
   };
-
-  // A block of text that starts clamped and opens on "more".
-  const clamp = (html) => `<div class="kn-more">${html}</div><a class="kn-more-toggle" data-kn-act="more">more</a>`;
 
   // The evidence card: the data artifact first, then the statement, then a short
   // context (take-home, method, where it sits in the paper, caveats).
@@ -835,6 +911,8 @@
       else if (act === 'more') { const open = t.previousElementSibling.classList.toggle('open'); t.textContent = open ? 'less' : 'more'; }
       else if (act === 'spec-mode') { state.specMode = arg; renderSpec(); }
       else if (act === 'scope') { state.scope = arg; renderGraph(); }
+      else if (act === 'decide') { const j = arg.indexOf(':'); decide(arg.slice(0, j), arg.slice(j + 1), t); }
+      else if (act === 'reject-ask') askReject(t, arg);
       else if (act === 'cv-page') { state.cv.page = arg; state.cv.mode = null; renderCanvas(); }
       else if (act === 'cv-mode') { state.cv.mode = arg; renderCanvas(); }
       else if (act === 'cv-color') { state.cv.color = arg; const v = { s: state.cv.s, tx: state.cv.tx, ty: state.cv.ty }; renderCanvas(); Object.assign(state.cv, v); applyView(); }
