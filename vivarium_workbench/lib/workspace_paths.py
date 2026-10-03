@@ -24,10 +24,9 @@ of raising. Call sites that relied on the old raise-when-absent semantics pass
 """
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Optional
-
-import yaml
 
 from viva_workspace import (
     LAYOUT_DEFAULTS,
@@ -39,6 +38,8 @@ from viva_workspace import paths as _vw_paths
 from viva_workspace.paths import LAYOUT_KEYS
 
 from vivarium_workbench.lib.investigation_members import investigation_member_slugs
+from vivarium_workbench.lib.path_safety import plain_name
+from vivarium_workbench.lib.yaml_io import load_yaml
 
 __all__ = [
     "WorkspacePaths",
@@ -47,7 +48,15 @@ __all__ = [
     "find_workspace_root",
     "study_dir",
     "package_slug",
+    "add_ws_to_sys_path",
 ]
+
+
+def add_ws_to_sys_path(ws_root: Path) -> None:
+    """Ensure the workspace root is on ``sys.path`` so its package is importable."""
+    ws = str(ws_root)
+    if ws not in sys.path:
+        sys.path.insert(0, ws)
 
 
 class WorkspacePaths(_BaseWorkspacePaths):
@@ -58,6 +67,10 @@ class WorkspacePaths(_BaseWorkspacePaths):
     the inherited ``load``/``from_config`` classmethods (which construct via
     ``cls(...)``) return instances of THIS subclass, keeping the override live.
     """
+
+    def study_dir(self, slug: str, must_exist: bool = False) -> Path:
+        """The shared resolver, but ``slug`` must be a plain name (see :func:`plain_name`)."""
+        return super().study_dir(plain_name(slug, "study name"), must_exist=must_exist)
 
     def study_owner(self, slug: str) -> Optional[str]:
         """Owning investigation slug for a study: nested layout, else the
@@ -80,7 +93,7 @@ class WorkspacePaths(_BaseWorkspacePaths):
             pass
         sy = d / "study.yaml"
         if sy.is_file():
-            data = yaml.safe_load(sy.read_text(encoding="utf-8")) or {}
+            data = load_yaml(sy) or {}
             owner = data.get("investigation")
             if owner:
                 return owner
@@ -98,7 +111,7 @@ class WorkspacePaths(_BaseWorkspacePaths):
             if not iy.is_file():
                 continue
             try:
-                data = yaml.safe_load(iy.read_text(encoding="utf-8")) or {}
+                data = load_yaml(iy) or {}
             except Exception:  # noqa: BLE001
                 continue
             for st in investigation_member_slugs(data):

@@ -10,11 +10,12 @@ The dashboard CLI's ``run-remote`` subcommand calls ``run_remote``.
 """
 from __future__ import annotations
 
+import json
 import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from vivarium_workbench.lib.pbg_export import export_composite_pbg  # noqa: E402 (module-level for patch)
 
@@ -28,6 +29,40 @@ _DEFAULT_POLL_INTERVAL = 10.0
 # single network blip doesn't fail a multi-hour run. Env-tunable for slow links.
 _DEFAULT_POLL_TIMEOUT = 7200.0  # 2 h wall-clock ceiling; <= 0 disables the deadline
 _MAX_CONSECUTIVE_POLL_ERRORS = 5
+
+
+# Paths the workbench itself (re)writes whenever it serves a workspace or runs something in it — the `.viv-build.json`
+# provenance stamp (#858), the rendered report shell (`<reports>/index.html`, `<reports>/assets/`), its per-start
+# registry/server state, and its run records and per-session state (the run registry, each study's/investigation's
+# `runs.db` and its SQLite sidecars, the composite-state and loom caches, the chat audit log). They are generated
+# output, not workspace code, and a remote dispatch installs only the code from git: counting them would make a clean,
+# pushed workspace look dirty the moment `vivarium-workbench serve` has run, and again after every run it dispatched.
+# Committed *results* under the reports dir (e.g. a per-model report) and any source or study definition are NOT
+# excluded. The reports and `.pbg` dirs are resolved through the workspace's `layout:` (a template-scaffolded
+# workspace keeps its reports under `workspace/reports/`), never assumed to sit at the root.
+_GENERATED_IN_REPORTS = ("index.html", "assets")
+_GENERATED_IN_PBG = ("registry-catalog", "server", "runs.jsonl", "composite-state-cache", "loom-layouts",
+                     "ai-actions.jsonl")
+
+
+def _not_workspace_code(ws_root: Path) -> "tuple[str, ...]":
+    """Git exclude pathspecs for the workbench's own generated output in ``ws_root`` (see the note above)."""
+    from vivarium_workbench.lib.workspace_paths import WorkspacePaths
+
+    specs = [":!.viv-build.json", ":(exclude,glob)**/runs.db", ":(exclude,glob)**/runs.db-*"]
+    try:
+        wp = WorkspacePaths.load(ws_root)
+    except Exception:  # noqa: BLE001 — an unparseable workspace.yaml: the default layout, as before layouts were read
+        wp = WorkspacePaths.from_config(ws_root, {})
+    root = ws_root.resolve()
+    for d, names in ((wp.reports, _GENERATED_IN_REPORTS), (wp.pbg, _GENERATED_IN_PBG)):
+        try:
+            rel = d.resolve().relative_to(root).as_posix()
+        except ValueError:                      # laid out outside the repo: git never reports it here
+            continue
+        # `literal`: a layout value is a path, never a pattern (`rep*` must not also hide `repX/index.html`)
+        specs += [f":(exclude,literal){name}" if rel == "." else f":(exclude,literal){rel}/{name}" for name in names]
+    return tuple(specs)
 
 
 def git_pip_url(ws_root: "Path | str") -> str:
@@ -54,7 +89,7 @@ def git_pip_url(ws_root: "Path | str") -> str:
     # must never block a remote dispatch (#858). The primary fix stamps it
     # before the baseline commit so it's normally clean anyway; this is
     # defense-in-depth for caches materialized by an older workbench.
-    status = _git(ws_root, "status", "--porcelain", "--", ".", ":!.viv-build.json")
+    status = _git(ws_root, "status", "--porcelain", "--", ".", *_not_workspace_code(ws_root))
     if status.strip():
         raise RuntimeError(
             f"Workspace at {ws_root} has uncommitted or untracked changes "
@@ -91,6 +126,75 @@ def git_pip_url(ws_root: "Path | str") -> str:
     return f"git+{origin_url}@{sha}"
 
 
+#: The site-named environment ``POST /viva/v1/composites`` accepts for a document run (viva-core
+#: ``NAMED_ENVIRONMENTS``): one container on the core runtime image. ``deployment-default`` is only
+#: the label a legacy submission is *recorded* under, not a name the route accepts.
+DEFAULT_BACKEND_ENVIRONMENT = "runtime"
+
+
+def backend_environment() -> dict:
+    """``environment`` for a /viva/v1 document run: ``VIVARIUM_WORKBENCH_BACKEND_ENVIRONMENT``
+    is a site-named environment (``runtime``) or ``id:<environment id>``; default ``runtime``."""
+    from vivarium_workbench.lib.env_compat import get_env
+
+    raw = (get_env("BACKEND_ENVIRONMENT", DEFAULT_BACKEND_ENVIRONMENT) or DEFAULT_BACKEND_ENVIRONMENT).strip()
+    return {"id": raw[3:]} if raw.startswith("id:") else {"name": raw}
+
+
+def viva_v1_document_options(
+    environment: dict, steps: int, extra_pip_deps: "list[str] | None", analysis_options: "dict | None",
+) -> dict:
+    """``execution.options`` for a document run. A named environment is one container: the
+    workspace code arrives as ``extra_pip_deps`` and ``analysis_options`` is refused by the
+    backend; an environment id is a simulator image that already holds the code."""
+    options: dict = {"interval_time": float(steps)}
+    if "name" in environment:
+        if extra_pip_deps:
+            options["extra_pip_deps"] = list(extra_pip_deps)
+    elif analysis_options:
+        options["analysis_options"] = analysis_options
+    return options
+
+
+# One batch-status read asks for this many simulation ids; a little past the run's row covers a simulation
+# created ahead of its row.
+_SIMULATION_LOOKUP_BATCH = 200
+_SIMULATION_LOOKUP_SLACK = 20
+
+
+def compose_simulation_id(client: "SmsApiClient", run: dict) -> int:
+    """The compose simulation a /viva/v1 document run became.
+
+    The run's ``job_id`` is ``compose:<n>``, but ``n`` is the ``compose_hpcrun`` row the run's job took, not the
+    simulation id the results route is keyed by: container builds take rows too, so the two drift apart (a run
+    whose job was ``compose:46`` was simulation 43) and the gap only grows. The backend has no route from one to
+    the other, so the simulation is found where its records are: the batch status read lists, for each
+    simulation id asked, its ``correlation_id`` (the run's own id) and ``database_id`` (that row). A simulation
+    is created with its row, so it is at or below ``n``: the read walks down from just above ``n`` in batches
+    until it finds it. A row is accepted only when BOTH agree with the run -- another run's results must never be
+    landed as this one's -- and nothing agreeing is an error, never a guess.
+    """
+    run_id = run.get("id")
+    job_id = str(run.get("job_id") or "")
+    kind, _, n = job_id.partition(":")
+    if not run_id or kind != "compose" or not n.isdigit():
+        raise RuntimeError(
+            f"run {run_id!r} has job_id {job_id!r}, not compose:<n>; its output has no "
+            "/viva/v1 download route the workbench knows (docs/backend-viva-v1.md)")
+    row_id = int(n)
+    top = row_id + _SIMULATION_LOOKUP_SLACK
+    while top >= 1:
+        ids = list(range(max(1, top - _SIMULATION_LOOKUP_BATCH + 1), top + 1))
+        for row in client.compose_status_batch(ids):
+            if row.get("correlation_id") == run_id and row.get("database_id") == row_id \
+                    and row.get("sim_id") is not None:
+                return int(row["sim_id"])
+        top = ids[0] - 1
+    raise RuntimeError(
+        f"the backend lists no compose simulation for run {run_id!r} (job {job_id}); its results cannot be "
+        "fetched without guessing which run is its own")
+
+
 def remote_dispatch_preflight(ws_root: "Path | str") -> dict:
     """Non-raising, structured counterpart to :func:`git_pip_url`'s guards.
 
@@ -108,7 +212,7 @@ def remote_dispatch_preflight(ws_root: "Path | str") -> dict:
         ws_root = Path(ws_root).resolve()
         # Same exclusion as git_pip_url: the .viv-build.json stamp is workbench
         # bookkeeping and must not block a dispatch (#858).
-        dirty = _git(ws_root, "status", "--porcelain", "--", ".", ":!.viv-build.json").strip()
+        dirty = _git(ws_root, "status", "--porcelain", "--", ".", *_not_workspace_code(ws_root)).strip()
         sha = _git(ws_root, "rev-parse", "HEAD").strip()
     except Exception as e:  # noqa: BLE001 — a git failure is a clean preflight fail, not a crash
         return {"ok": False, "reason": "error", "sha": "", "dirty_files": "",
@@ -207,6 +311,12 @@ def run_remote(
 
     ws_root = Path(ws_root).resolve()
 
+    # Only an operator who NAMED a backend (``serve --backend-base-url``) that runs
+    # documents via /viva/v1/composites takes that route; a caller-supplied client
+    # (CLI ``run-remote``, tests) and every other deployment keep /compose/v1.
+    from vivarium_workbench.lib.remote_pinned import uses_viva_v1_dispatch
+
+    via_viva_v1 = client is None and uses_viva_v1_dispatch(ws_root)
     if client is None:
         client = _SmsApiClient(_sms_api_base())
 
@@ -288,23 +398,38 @@ def run_remote(
     # double built against the pre-Task-8 compose_submit(pbg_bytes,
     # extra_pip_deps=, interval_time=) signature (no **kwargs catch-all) keeps
     # working unchanged when there's nothing to inject.
-    compose_kwargs: dict = dict(extra_pip_deps=extra_pip_deps, interval_time=float(steps))
-    if analysis_options:
-        compose_kwargs["analysis_options"] = analysis_options
-    sim_id = client.compose_submit(pbg_bytes, **compose_kwargs)
-    print(f"Submitted. Simulation id: {sim_id}")
+    if via_viva_v1:
+        run = client.create_composite_run(
+            environment=backend_environment(),
+            document=json.loads(pbg_bytes),
+            execution={"options": viva_v1_document_options(
+                backend_environment(), steps, extra_pip_deps, analysis_options)},
+            label=f"workbench: {composite_id}",
+        )
+        sim_id = run["id"]
+        print(f"Submitted to /viva/v1/composites. Run id: {sim_id}")
+        status_of = client.composite_run_status
+    else:
+        compose_kwargs: dict = dict(extra_pip_deps=extra_pip_deps, interval_time=float(steps))
+        if analysis_options:
+            compose_kwargs["analysis_options"] = analysis_options
+        sim_id = client.compose_submit(pbg_bytes, **compose_kwargs)
+        print(f"Submitted. Simulation id: {sim_id}")
+        status_of = None
 
     # Poll until terminal state — bounded by a wall-clock deadline and tolerant of a
     # few consecutive transient errors (see _poll_until_terminal).
-    status, status_data = _poll_until_terminal(client, sim_id, poll_interval, poll_timeout)
+    status, status_data = _poll_until_terminal(
+        client, sim_id, poll_interval, poll_timeout, **({"status_of": status_of} if status_of else {}))
 
     if status != "completed":
         raise RuntimeError(
             f"Remote run {sim_id} ended with status '{status}': {status_data}"
         )
 
-    # Download results (results.tar.gz — T5b)
-    results_path = client.download_compose_results(sim_id, dest)
+    # Download results (results.tar.gz — T5b). A /viva/v1 run's output is the compose
+    # simulation it became (``job_id`` = ``compose:<n>``).
+    results_path = client.download_compose_results(compose_simulation_id(client, run) if via_viva_v1 else sim_id, dest)
     print(f"Results landed at: {results_path}")
     return results_path
 
@@ -362,9 +487,10 @@ _TERMINAL_STATUSES = ("completed", "failed", "error", "cancelled")
 
 def _poll_until_terminal(
     client: "SmsApiClient",
-    sim_id: int,
+    sim_id: "int | str",
     poll_interval: float,
     poll_timeout: float,
+    status_of: "Callable[[int | str], dict] | None" = None,
 ) -> "tuple[str, dict]":
     """Poll ``client.compose_status(sim_id)`` until a terminal status.
 
@@ -383,7 +509,7 @@ def _poll_until_terminal(
     consecutive_errors = 0
     while True:
         try:
-            status_data = client.compose_status(sim_id)
+            status_data = (status_of or client.compose_status)(sim_id)
             consecutive_errors = 0
         except SmsApiError as exc:
             consecutive_errors += 1

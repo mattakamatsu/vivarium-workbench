@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vivarium-workbench"
-version = "0.3.91"
+version = "0.4.0"
 description = "Web-based workbench for Vivarium / process-bigraph workspaces"
 authors = [{name = "Vivarium Collective", email = "team@vivarium-collective.org"}]
 requires-python = ">=3.11"
@@ -51,7 +51,12 @@ dependencies = [
     # and ships a colliding real `pbg_emitters` package; pinning viva-emitters here
     # keeps THIS project off it. See PR body for the still-transitive superpowers
     # pull and the one narrow `process_bigraph.emitter` re-export gap in the shim.)
-    "viva-emitters[sqlite,xarray]>=0.2.3",
+    # `[parquet]` added: viva_emitters.run_reader normalizes results from every
+    # backend (sqlite/parquet/xarray) into a polars DataFrame, so it imports
+    # `polars` unconditionally at module level — not lazily like duckdb/xarray.
+    # Without this extra, `polars` is absent and discover_generators skips
+    # run_reader entirely (ModuleNotFoundError: No module named 'polars').
+    "viva-emitters[sqlite,xarray,parquet]>=0.2.3",
     "xarray>=2026.04",
     # Uncapped (>= not ~=): ~=3.1.6 excluded 3.2.x — a downgrade for py3.12+ vs
     # the prior version-split. The [test] extra below uses a bare `zarr`, so
@@ -73,15 +78,21 @@ dependencies = [
     # 0.23.0 declares viva-emitters>=0.2.3, so the floor is bumped here. The
     # [tool.uv.sources] git pin below stays for main-branch unification with the
     # sibling process-packages (see that section).
-    "viva-superpowers>=0.23.0",
-    # viva-superpowers requires pbg-basic-processes, which is not yet on
+    # `[evaluator]` added: viva_superpowers.study_evaluator imports `polars` at
+    # module level, and vivarium_workbench.lib.readout_validation transitively
+    # imports it via readout_resolver -> study_evaluator. Without this extra,
+    # `polars` is absent and discover_generators skips study_evaluator,
+    # readout_resolver, readout_migration, and readout_validation
+    # (ModuleNotFoundError: No module named 'polars').
+    "viva-superpowers[evaluator]>=0.23.0",
+    # viva-superpowers requires viva-basic-processes, which is not yet on
     # PyPI. Declare it BARE here and supply the git URL via [tool.uv.sources]
     # below — NOT as an inline `pkg @ git+...` direct reference. A baked-in
     # branch URL becomes part of this package's published metadata, and uv
-    # refuses to unify it with the bare `pbg-basic-processes` requirement coming
+    # refuses to unify it with the bare `viva-basic-processes` requirement coming
     # from viva-superpowers → "conflicting URLs" failures in any project that
     # depends on vivarium-dashboard transitively.
-    "pbg-basic-processes",
+    "viva-basic-processes",
     "investigation-contracts",
     # The ecosystem ledger. Distribution renamed viva-marketplace → viva-catalog
     # (it still ships the viva_marketplace import package as a shim).
@@ -89,7 +100,7 @@ dependencies = [
     # topic-discovered modules.json when installed (single source of truth for the
     # Registry/Marketplace tab); without it the dashboard falls back to
     # pbg-superpowers' stale bundled copy. Not on PyPI → bare here,
-    # git URL via [tool.uv.sources] below (same pattern as pbg-basic-processes).
+    # git URL via [tool.uv.sources] below (same pattern as viva-basic-processes).
     "viva-catalog",
     # Shared workspace-layout source of truth (WorkspacePaths, find_workspace_root,
     # study_dir, canonical-run outcomes, package naming). vivarium-workbench's
@@ -105,6 +116,14 @@ viz = ["matplotlib", "imageio", "numpy"]
 # each study's composite loom as a PNG. After installing, fetch the browser once:
 #   python -m playwright install chromium
 loom-render = ["playwright>=1.40"]
+# Built-in AI chat (docs/ai-chat.md): provider-agnostic tool loop + approvals via
+# pydantic-ai, in-process ASGI calls via httpx, key storage via the OS keyring.
+# Optional so the tool stays installable without any LLM SDKs; every chat route
+# answers 503 "chat extra not installed" when pydantic-ai isn't importable.
+# 2.51.0 is the release the approval/streaming flow was verified against
+# (ApprovalRequired + ctx.tool_call_approved, DeferredToolResults, run_stream_events).
+# `mcp` (the official SDK, 2.x) serves the workbench's tools to Claude Code (docs/ai-chat.md, "Claude Code").
+chat = ["pydantic-ai-slim[anthropic,openai,google,bedrock]>=2.51.0,<3", "httpx>=0.27", "keyring>=24", "mcp>=2.3,<3"]
 dev = ["pytest>=7.4", "pytest-timeout", "pytest-json-report>=1.5", "pytest-xdist>=3.5", "pytest-split>=0.9", "mypy>=1.8", "httpx>=0.27", "import-linter>=2.0"]
 # Optional readers used only by parts of the test suite (parquet/zarr run
 # stores). Without them those tests skip (via pytest.importorskip) rather than
@@ -127,7 +146,7 @@ vivarium-dashboard = "vivarium_workbench.cli:main"
 vdash = "vivarium_workbench.cli:main"
 vivarium-dashboard-publish = "vivarium_workbench.publish:main"
 
-# Git source for the bare pbg-basic-processes dependency (not on PyPI). uv reads
+# Git source for the bare viva-basic-processes dependency (not on PyPI). uv reads
 # this when vivarium-dashboard is the root project; consumers that depend on it
 # transitively supply the same URL via their own [tool.uv.sources]. This keeps
 # the URL OUT of the published metadata so it never conflicts with the bare
@@ -147,7 +166,7 @@ vivarium-dashboard-publish = "vivarium_workbench.publish:main"
 # to the same rev, not just this one. Drop the source + pin a PyPI floor once
 # viva-superpowers ships a release that requires viva-emitters.
 viva-superpowers = { git = "https://github.com/vivarium-collective/viva-superpowers.git", branch = "main" }
-pbg-basic-processes = { git = "https://github.com/vivarium-collective/pbg-basic-processes.git", branch = "main" }
+viva-basic-processes = { git = "https://github.com/vivarium-collective/viva-basic-processes.git", branch = "main" }
 viva-catalog = { git = "https://github.com/vivarium-collective/viva-marketplace.git", branch = "main" }
 viva-workspace = { git = "https://github.com/vivarium-collective/viva-workspace.git", branch = "main" }
 # investigation-contracts is declared bare in [project.dependencies] (kept out
@@ -281,6 +300,7 @@ files = [
     "vivarium_workbench/lib/active_workspace.py",
     "vivarium_workbench/lib/investigation_status.py",
     "vivarium_workbench/lib/saved_visualizations.py",
+    "vivarium_workbench/lib/yaml_io.py",
     "vivarium_workbench/lib/data_sources.py",
     "vivarium_workbench/lib/git_status.py",
     "vivarium_workbench/lib/investigation_views.py",
@@ -331,6 +351,7 @@ files = [
     "vivarium_workbench/lib/investigation_viz_mutations.py",
     "vivarium_workbench/lib/job_status_views.py",
     "vivarium_workbench/lib/csrf.py",
+    "vivarium_workbench/lib/path_safety.py",
     "vivarium_workbench/lib/source_switch_views.py",
     "vivarium_workbench/lib/source_build_views.py",
     "vivarium_workbench/lib/remote_run_views.py",
@@ -361,6 +382,14 @@ files = [
     "vivarium_workbench/lib/install_views.py",
     "vivarium_workbench/lib/catalog_install_views.py",
     "vivarium_workbench/lib/catalog_uninstall_views.py",
+    "vivarium_workbench/lib/ai_auth.py",
+    "vivarium_workbench/lib/ai_views.py",
+    "vivarium_workbench/lib/ai_tools.py",
+    "vivarium_workbench/lib/ai_chat.py",
+    "vivarium_workbench/lib/ai_skills.py",
+    "vivarium_workbench/lib/claude_cli.py",
+    "vivarium_workbench/lib/ai_claude_code.py",
+    "vivarium_workbench/lib/claude_mcp.py",
 ]
 plugins = ["pydantic.mypy"]
 ignore_missing_imports = true

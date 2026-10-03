@@ -37,7 +37,9 @@ class RemoteOrigin(BaseModel):
     """
 
     deployment: str            # prov["source"], e.g. "smsvpctest"
-    simulation_id: int
+    # sms-api's integer simulation id, or a /viva/v1 run's own id (the backend's string, e.g.
+    # "simulation-E9Ec819") while that run is dispatched and not yet landed.
+    simulation_id: Union[int, str]
     experiment_id: Optional[str] = None
     backend: Optional[str] = None       # e.g. "ray"
     s3_uri: Optional[str] = None
@@ -86,6 +88,9 @@ class SimRow(BaseModel):
     completed_at: Optional[float] = None
     db_path: Optional[str] = None   # None when the row isn't backed by a runs.db
     store_path: Optional[str] = None   # native data store (zarr/parquet dir or s3 uri); None -> data lives in db_path
+    # The backend a run executed on (e.g. "sms.cam.uchc.edu"), independent of where its data now lives: a
+    # landed /viva/v1 run has ran_on set and remote_origin None. None for a run that ran in this workspace.
+    ran_on: Optional[str] = None
     # Canonically "xarray" | "parquet" | "sqlite" (``EmitterKind``), but a
     # spec may declare a free-form emitter (e.g. "unknown"), so accept any str.
     emitter: Optional[str] = None
@@ -3036,24 +3041,6 @@ class StudyReproduceRequest(BaseModel):
     run_id: str = ""
 
 
-class ReproduceResult(BaseModel):
-    """Result of ``POST /api/study-reproduce`` — the new run's launch result
-    plus reproduction provenance (``origin``, and on success the replayed
-    ``reran`` run_id this new run reproduces).
-
-    ``extra="allow"``: the wrapped launcher (``study_runs.launch_into_study``)
-    contributes a variable result shape (``simulation_id``, ``status``, ...);
-    only the fields this route controls are typed.
-    """
-
-    model_config = ConfigDict(extra="allow")
-
-    run_id: Optional[str] = None
-    origin: Optional[str] = None
-    status: Optional[str] = None
-    error: Optional[str] = None
-
-
 class InvestigationRerunRequest(BaseModel):
     """POST /api/investigation-rerun request body — ``{"investigation"}``.
 
@@ -3454,3 +3441,111 @@ class CatalogUninstallRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     name: str = ""
+
+
+class AiProviderStatus(BaseModel):
+    """One provider row of ``GET /api/ai/status``. Never carries a key.
+
+    ``source`` is where the credential comes from (``keyring`` / ``memory`` /
+    ``environment`` / ``aws``), ``None`` when the provider is not configured.
+    """
+
+    id: str
+    configured: bool
+    source: Optional[str] = None
+    base_url: Optional[str] = None
+
+
+class AiSelection(BaseModel):
+    """The chosen provider + model (non-secret)."""
+
+    provider: str
+    model: str
+
+
+class AiStatusPayload(BaseModel):
+    """``GET /api/ai/status``. ``available`` is False when the ``[chat]`` extra
+    is not installed or the chat is switched off (``reason`` says which); ``storage_mode`` is ``keyring`` (loopback bind) or
+    ``memory`` (hosted — keys live only in this process, per session).
+
+    Source: ``lib.ai_views.ai_status``.
+    """
+
+    available: bool
+    reason: Optional[str] = None
+    providers: list[AiProviderStatus]
+    selected: Optional[AiSelection] = None
+    storage_mode: Literal["keyring", "memory"]
+
+
+class AiOllamaModelsPayload(BaseModel):
+    """``POST /api/ai/ollama-models`` — the models installed in an Ollama server (its
+    ``/api/tags``); ``source`` is the URL asked."""
+
+    models: list[str]
+    source: str
+
+
+class AiOllamaModelsRequest(BaseModel):
+    """``POST /api/ai/ollama-models`` body: the Ollama endpoint to ask (default: the saved one, else localhost)."""
+
+    base_url: Optional[str] = Field(default=None, max_length=2048)
+
+
+class AiCredentialsRequest(BaseModel):
+    """``POST /api/ai/credentials`` body. ``api_key`` (or ``base_url`` for
+    ``openai-compatible``) is checked with one real 1-token request to ``model``
+    before anything is stored."""
+
+    provider: str = Field(max_length=64)
+    model: str = Field(max_length=256)
+    api_key: Optional[str] = Field(default=None, max_length=8192)
+    base_url: Optional[str] = Field(default=None, max_length=2048)
+
+
+class AiSelectRequest(BaseModel):
+    """``POST /api/ai/select`` body — switch provider/model."""
+
+    provider: str = Field(max_length=64)
+    model: str = Field(max_length=256)
+
+
+class AiOkPayload(BaseModel):
+    """``{ok: true, provider, model?, source?}`` acknowledgement for the
+    ``/api/ai/*`` writes."""
+
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool
+    provider: str
+
+
+class ChatTurnRequest(BaseModel):
+    """``POST /api/chat/turn`` body. ``messages`` is the transcript the browser
+    got back in the previous turn's ``done`` frame (pydantic-ai messages as
+    JSON; the server stores none). Send exactly one of ``prompt`` (a new user
+    message) or ``deferred_results`` (``{"approvals": {tool_call_id: true |
+    {"denied": reason}}}`` — the user's decision on the calls the previous turn
+    paused on). The response is an NDJSON stream (see ``lib.ai_chat``).
+    """
+
+    messages: list[dict[str, Any]] = Field(default_factory=list, max_length=1000)
+    prompt: Optional[str] = Field(default=None, max_length=300_000)   # attached text files are inlined
+    deferred_results: Optional[dict[str, Any]] = None
+    # marimo's footer modes: manual = pure chat (no tools), ask = read-only tools,
+    # agent = read + write tools (every write still pauses for approval).
+    mode: Literal["manual", "ask", "agent"] = "agent"
+    # Inject a live workspace summary into the instructions (costs tokens, and it leaves the machine).
+    # Unset: on for a local (keyring) server, off on a shared one. Manual mode never sends it.
+    include_manifest: Optional[bool] = None
+
+
+class AiCapabilitiesPayload(BaseModel):
+    """``GET /api/ai/capabilities`` — what the assistant can reach, counted from the live
+    OpenAPI (feeds the chat's Capabilities popover). ``excluded`` lists the deliberately
+    withheld routes/tags."""
+
+    reads: int
+    writes: int
+    excluded: list[str]
+

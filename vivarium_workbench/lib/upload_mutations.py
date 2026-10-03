@@ -25,13 +25,13 @@ import base64
 import hashlib
 import re
 import shutil
-import sys
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from vivarium_workbench.lib import investigation_status as _invstatus
+from vivarium_workbench.lib.path_safety import plain_name, resolve_inside
 from vivarium_workbench.lib.imports import register_import
 from vivarium_workbench.lib.study_spec import SLUG_RE as _SLUG_RE
 from vivarium_workbench.lib.workspace_yaml import (
@@ -46,11 +46,10 @@ from vivarium_workbench.lib.workspace_yaml import (
 # ---------------------------------------------------------------------------
 
 
-def _ws_add_to_sys_path(ws_root: Path) -> None:
-    """Ensure the workspace root is on ``sys.path`` so its package is importable."""
-    ws = str(ws_root)
-    if ws not in sys.path:
-        sys.path.insert(0, ws)
+from vivarium_workbench.lib.workspace_paths import (
+    add_ws_to_sys_path as _ws_add_to_sys_path,
+    WorkspacePaths as _WorkspacePaths,
+)
 
 
 def _safe_slug(s: str) -> str:
@@ -58,6 +57,23 @@ def _safe_slug(s: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9_-]", "-", s)
     s = re.sub(r"-+", "-", s).strip("-")
     return s[:40]
+
+
+def _investigation_inputs_rel(ws_root: Path, inv: str) -> str:
+    """Return the investigation's ``inputs`` dir RELATIVE to ``ws_root``, honouring
+    the workspace ``layout:`` map (e.g. ``workspace/investigations/<inv>/inputs``).
+
+    Upload destinations must land next to the resolved ``investigation.yaml``.
+    Hardcoding ``investigations/<inv>/inputs`` writes to a second, top-level
+    ``investigations/`` tree when the workspace relocates investigations via
+    ``layout:`` — the investigation.yaml then records inputs that point outside its
+    own directory. Uses the same ``layout``-resolved relative dir as the rest of
+    the code; falls back to the flat path if resolution fails."""
+    try:
+        base = _WorkspacePaths.load(ws_root).rel("investigations")
+    except Exception:
+        base = "investigations"
+    return f"{base}/{inv}/inputs"
 
 
 def _save_upload(file_b64: str, target_path: Path) -> str:
@@ -133,15 +149,6 @@ def persist_composite_config(ws_root: Path, body: dict[str, Any]) -> "tuple[dict
     }, 200
 
 
-def _investigation_yaml_path(ws_root: Path, inv: str) -> "Path | None":
-    """Resolve investigations/<inv>/investigation.yaml, or None if missing."""
-    for d in _invstatus.iter_iset_dirs(ws_root):
-        if d.name == inv:
-            p = d / "investigation.yaml"
-            return p if p.is_file() else None
-    return None
-
-
 def _append_investigation_input(ws_root: Path, inv: str, category: str, entry: Any) -> bool:
     """Append ``entry`` to investigation.yaml's ``inputs.<category>`` list.
 
@@ -150,7 +157,7 @@ def _append_investigation_input(ws_root: Path, inv: str, category: str, entry: A
     (references). Prefers ruamel for round-trip preservation, falling back to
     safe_dump. Returns True on success.
     """
-    target = _investigation_yaml_path(ws_root, inv)
+    target = _invstatus.investigation_yaml_path(ws_root, inv)
     if target is None:
         return False
 
@@ -230,8 +237,9 @@ def register_dataset(ws_root: Path, body: dict[str, Any]) -> "tuple[dict, int]":
     if file_b64:
         if not filename:
             return {"error": "filename is required when file_b64 is provided"}, 400
+        plain_name(filename, "filename")  # a name, not a path: it is joined onto the dataset directory
         if investigation:
-            dest_rel = f"investigations/{investigation}/inputs/datasets/{_safe_slug(name)}/{filename}"
+            dest_rel = f"{_investigation_inputs_rel(ws_root, investigation)}/datasets/{_safe_slug(name)}/{filename}"
         else:
             dest_rel = f"datasets/{_safe_slug(name)}/{filename}"
         entry["path"] = dest_rel
@@ -247,7 +255,7 @@ def register_dataset(ws_root: Path, body: dict[str, Any]) -> "tuple[dict, int]":
 
     # --- mutation (formerly the action() closure) ---
     if file_b64:
-        dest = ws_root / entry["path"]
+        dest = resolve_inside(ws_root, entry["path"], what="dataset path")
         sha = _save_upload(file_b64, dest)
         entry["sha256"] = sha
     elif path and not file_b64:
@@ -323,7 +331,7 @@ def register_expert_doc(ws_root: Path, body: dict[str, Any]) -> "tuple[dict, int
     else:
         claims_supported = []
 
-    expert_dir = (f"investigations/{investigation}/inputs/expert"
+    expert_dir = (f"{_investigation_inputs_rel(ws_root, investigation)}/expert"
                   if investigation else "references/expert")
 
     if file_b64:

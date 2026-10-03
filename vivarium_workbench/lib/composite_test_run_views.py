@@ -27,7 +27,6 @@ logic for now — the dedup happens at the flip.
 from __future__ import annotations
 
 import json
-import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,20 +35,11 @@ import yaml
 
 from vivarium_workbench.lib import composite_runs as cr
 from vivarium_workbench.lib import run_registry
+from vivarium_workbench.lib.path_safety import plain_name
 from vivarium_workbench.lib.workspace_paths import WorkspacePaths
 
 
-def _ws_add_to_sys_path(ws_root: Path) -> None:
-    """Make the workspace's own Python package(s) importable.
-
-    Replicates ``server._ws_add_to_sys_path`` (which uses the ``WORKSPACE``
-    global) with the root threaded explicitly: insert ``ws_root`` on ``sys.path``
-    so the workspace package (e.g. ``pbg_chromosome_rep1``) resolves as a
-    top-level package.
-    """
-    ws = str(ws_root)
-    if ws not in sys.path:
-        sys.path.insert(0, ws)
+from vivarium_workbench.lib.workspace_paths import add_ws_to_sys_path as _ws_add_to_sys_path
 
 
 # Step count above which a run gets a non-blocking "this may be heavy" warning
@@ -321,6 +311,8 @@ def composite_test_run(ws_root: Path, body: dict) -> tuple[dict, int]:
     }
     if not spec_id:
         return {"error": "missing id"}, 400
+    # The id becomes the run id, and the run id becomes a directory name under .pbg/runs/.
+    plain_name(spec_id, "composite id")
     # A scaffolded study.yaml carries ``composite: replace_me.composites.placeholder``
     # (scaffold_yaml.py) as a sentinel the author is meant to REPLACE with a real
     # composite id. It never names a runnable composite: dispatching it spawns a
@@ -363,7 +355,21 @@ def composite_test_run(ws_root: Path, body: dict) -> tuple[dict, int]:
     # and the pinned case to the same image dispatch, so they can never drift.
     build_ref = None
     target = "local"
-    cloud = resolve_cloud_target(ws_root, body)
+    from vivarium_workbench.lib import remote_pinned
+    from vivarium_workbench.lib import remote_run as _remote_run
+
+    if remote_pinned.uses_viva_v1_dispatch(ws_root):
+        # The named backend runs this composite as a document (run_remote ->
+        # POST /viva/v1/composites): no cloud image to resolve. A named environment
+        # installs the workspace FROM GIT, so the clean+pushed preflight still applies.
+        target = "deployment"
+        cloud = None
+        pf = _remote_run.remote_dispatch_preflight(ws_root) if "name" in _remote_run.backend_environment() else {"ok": True}
+        if not pf.get("ok"):
+            return {"error": pf.get("message", "workspace not ready to run remotely"),
+                    "reason": pf.get("reason"), "preflight": pf, "run_target": "deployment"}, 409
+    else:
+        cloud = resolve_cloud_target(ws_root, body)
     if isinstance(cloud, CloudTarget):
         cfg_fn = (body.get("config_filename") or "").strip() or None
         return _dispatch_build_image_run(
@@ -400,7 +406,17 @@ def composite_test_run(ws_root: Path, body: dict) -> tuple[dict, int]:
     run_id = plan.run_id
     run_dir = WorkspacePaths.load(ws_root).pbg / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
-    log_rel = str((run_dir / "run.log").relative_to(ws_root))
+    try:
+        log_rel = str((run_dir / "run.log").relative_to(ws_root))
+    except ValueError:
+        # WorkspacePaths.pbg may resolve outside ws_root when VIVARIUM_PBG_DIR
+        # is set (viva-workspace#1 — redirects .pbg off a network-mounted
+        # workspace root onto local/ephemeral storage). Store the absolute
+        # path instead: the one consumer that reads this back
+        # (composite_run_views.py's ``ws_root / log_rel``) resolves correctly
+        # either way, since pathlib discards the left operand of ``/`` when
+        # the right operand is already absolute.
+        log_rel = str(run_dir / "run.log")
     request_path = run_dir / "request.json"
     request_path.write_text(json.dumps({
         "run_id": run_id,
@@ -435,6 +451,10 @@ def composite_test_run(ws_root: Path, body: dict) -> tuple[dict, int]:
         emitter=None, emit_paths=emit_paths, runtime={}, pkg=pkg,
         ws_root=ws_root,
     )
+    # Where it runs, recorded in the manifest -- never in params, which a re-run sends back as the composite's
+    # inputs. The run lands into this workspace's store, so without this its Origin would read "local".
+    if plan.target == "deployment":
+        manifest["ran_on"] = remote_pinned.remote_deployment_name()
 
     conn = cr.connect(db_file)
     try:

@@ -75,6 +75,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
         print(f"ERROR: not a workspace (no workspace.yaml): {workspace}", file=sys.stderr)
         return 2
 
+    backend_url = getattr(args, "backend_base_url", None)
+    if backend_url:
+        from vivarium_workbench.lib.sms_api_client import normalize_backend_base_url
+        try:
+            args.backend_base_url = normalize_backend_base_url(backend_url)
+        except ValueError as e:
+            print(f"ERROR: --backend-base-url: {e}", file=sys.stderr)
+            return 2
+
     if getattr(args, "detach", False):
         return _serve_detached(workspace, args)
 
@@ -93,9 +102,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if getattr(args, "trust_proxy", False):
         os.environ["VIVARIUM_WORKBENCH_TRUST_PROXY"] = "1"
 
+    if backend_url:
+        os.environ["VIVARIUM_WORKBENCH_BACKEND_BASE_URL"] = args.backend_base_url
+
     allowed = getattr(args, "allowed_origin", None) or []
     if allowed:
         os.environ["VIVARIUM_WORKBENCH_ALLOWED_ORIGINS"] = ",".join(allowed)
+
+    if getattr(args, "no_chat", False):
+        os.environ["VIVARIUM_WORKBENCH_CHAT"] = "0"
+
+    allowed_hosts = getattr(args, "allowed_host", None) or []
+    if allowed_hosts:
+        os.environ["VIVARIUM_WORKBENCH_ALLOWED_HOSTS"] = ",".join(allowed_hosts)
 
     # Render the dashboard HTML once before serving.
     try:
@@ -1092,6 +1111,12 @@ def _serve_detached(workspace: Path, args: argparse.Namespace) -> int:
         cmd += ["--host", args.host]
     if getattr(args, "base_path", ""):
         cmd += ["--base-path", args.base_path]
+    for h in getattr(args, "allowed_host", None) or []:
+        cmd += ["--allowed-host", h]
+    if getattr(args, "backend_base_url", None):
+        cmd += ["--backend-base-url", args.backend_base_url]
+    if getattr(args, "no_chat", False):
+        cmd += ["--no-chat"]
 
     with open(log_file, "wb") as log:
         proc = subprocess.Popen(  # noqa: S603
@@ -1376,6 +1401,25 @@ def main(argv: list[str] | None = None) -> int:
              "even when the proxy rewrites Host and omits X-Forwarded-Host "
              "(sets VIVARIUM_WORKBENCH_ALLOWED_ORIGINS). Repeatable. Use behind "
              "a proxy you control — an ALB terminating a /workbench subpath.",
+    )
+    p_serve.add_argument(
+        "--no-chat", action="store_true",
+        help="Switch the built-in AI chat off (sets VIVARIUM_WORKBENCH_CHAT=0). The chat is on by default only "
+             "for a loopback, un-proxied bind; set VIVARIUM_WORKBENCH_CHAT=1 to enable it elsewhere.",
+    )
+    p_serve.add_argument(
+        "--allowed-host", action="append", metavar="HOST",
+        help="Add a Host name (no port) that a loopback-bound server accepts besides localhost / "
+             "127.0.0.1 / [::1] — for a tunnel or port-forward that keeps its public Host "
+             "(sets VIVARIUM_WORKBENCH_ALLOWED_HOSTS). Repeatable. Without it such requests get 400.",
+    )
+    p_serve.add_argument(
+        "--backend-base-url", default=None, metavar="URL",
+        help="Base URL of the compute backend (a viva-api / viva-core deployment, e.g. "
+             "https://sms.cam.uchc.edu) that runs, tracks and returns this workspace's "
+             "simulations. Sets VIVARIUM_WORKBENCH_BACKEND_BASE_URL; overrides the "
+             "VIVA_API_BASE / SMS_API_BASE aliases. The UI and chat stay local. "
+             "Credentials in the URL are refused.",
     )
     p_serve.add_argument(
         "--detach", action="store_true",

@@ -1,10 +1,10 @@
 # Vivarium Workbench — AI Onboarding
 
 **Audience:** an AI agent setting up a **new** Vivarium Workbench workspace repo and driving it.
-**What the Workbench is:** a local web UI + HTTP API over a *process-bigraph workspace* (a folder with a `workspace.yaml` holding composites, studies, investigations, and runs). It **reads and writes** the workspace's files and commits each change to git, so every action has an audit trail.
-**Two layers, keep them separate:**
-- **The Workbench** = server/UI/data. It has **no AI dependencies** — pure Python + static assets.
-- **The LLM layer** = the `viva-superpowers` Claude Code plugin (skills that *drive* the Workbench's HTTP API). All AI lives here, never in the Workbench. (See §4.)
+**What the Workbench is:** a local web UI + HTTP API over a *process-bigraph workspace* (a folder with a `workspace.yaml` holding composites, studies, investigations, and runs). It **reads and writes** the workspace's files and commits authoring actions to git for an audit trail (note: catalog install/uninstall and study runs currently defer or skip the commit under the FastAPI server).
+**Two layers:**
+- **The Workbench** = server/UI/data. Its core has **no AI dependencies** — pure Python + static assets. It also ships an *optional* built-in chat (`pip install 'vivarium-workbench[chat]'`, see [ai-chat.md](ai-chat.md)).
+- **The LLM layer for Claude Code** = the `viva-superpowers` plugin (skills that *drive* the Workbench's HTTP API). (See §4.)
 
 ---
 
@@ -31,7 +31,7 @@ python3 scripts/lint-workspace.py   # expect: "workspace lint: OK"
 
 After this you have: `workspace.yaml`, a `pbg_<name>/` Python package, `composites/`, `studies/`, `investigations/`, and a `.pbg/` control dir. The template works standalone — **no plugin or Claude Code required** for the base tool.
 
-> If you're adding the Workbench to an *existing* process-bigraph project instead of scaffolding, just ensure the repo root has a valid `workspace.yaml` and `uv pip install vivarium-workbench` into its venv. (Note: not on PyPI during beta — install editable from a clone of `vivarium-collective/vivarium-workbench` if the PyPI install fails.)
+> If you're adding the Workbench to an *existing* process-bigraph project instead of scaffolding, just ensure the repo root has a valid `workspace.yaml` and `uv pip install vivarium-workbench` into its venv (it resolves from PyPI; or install editable from a clone of `vivarium-collective/vivarium-workbench` for development).
 
 ---
 
@@ -51,7 +51,7 @@ On start it writes the live base URL to **`.pbg/server/server-info`** — that f
 
 ## 3. Verify it's up (agent-friendly checks)
 ```bash
-BASE=$(cat .pbg/server/server-info | tr -d '[:space:]')   # e.g. http://127.0.0.1:8765
+BASE=$(python3 -c "import json;print(json.load(open('.pbg/server/server-info'))['url'])")   # e.g. http://127.0.0.1:8765
 curl -s "$BASE/api/workspace-manifest" | head              # one-call situational-awareness snapshot
 ```
 Useful endpoints:
@@ -64,7 +64,7 @@ Useful endpoints:
 ## 4. The LLM layer — how an AI works with the Workbench
 
 ### 4.1 The principle
-The **Workbench is AI-free**. All AI capability is packaged as the **`viva-superpowers`** Claude Code plugin (v0.16.0): a set of `viva-*` **skills** that call the Workbench's HTTP API to author and run models. This keeps the tool auditable and the AI swappable.
+The Workbench **core is AI-free**; AI is either (a) the **`viva-superpowers`** Claude Code plugin — a set of `viva-*` **skills** that call the Workbench's HTTP API to author and run models — or (b) the Workbench's own **optional built-in chat** (the `[chat]` extra): a provider-agnostic assistant tab where you bring your own provider/model and **every non-GET action needs your approval** (see [ai-chat.md](ai-chat.md)). Both drive the same public HTTP API — neither has a private back door — so the tool stays auditable and the AI swappable. The skills remain the Claude Code path; the built-in chat is for users without it.
 
 ### 4.2 One-time agent setup
 ```
@@ -80,7 +80,7 @@ The **Workbench is AI-free**. All AI capability is packaged as the **`viva-super
 - **Read the contract, not the prose:** `GET /openapi.json` is authoritative for shapes.
 - **Orient in one call:** `GET /api/workspace-manifest` (state) + `GET /api/linkage-index` (graph) before you start editing.
 - **Runs are asynchronous:** a run returns a `run_id`; poll its status endpoint until done; the durable artifact is `studies/<slug>/runs.db`. Check the run's *result field*, not just the HTTP status (a failed run can still return 200).
-- **Every write commits to git** in the workspace — your changes are a reviewable history.
+- **Writes land in the workspace files; not every write commits to git.** Some routes commit on the active branch, but many FastAPI write paths defer the commit (e.g. `POST /api/study-create` scaffolds the study and leaves it uncommitted) — check `git status` and commit through the Branch tab / `/api/branch/push`. Built-in-chat mutations are additionally recorded in `.pbg/ai-actions.jsonl`.
 
 ### 4.4 The skills (what each is for)
 | Skill | Purpose |
@@ -127,7 +127,7 @@ python3 scripts/lint-workspace.py           # -> "workspace lint: OK"
 vwb serve --workspace .                      # writes .pbg/server/server-info
 
 # --- agent orientation ---
-BASE=$(cat .pbg/server/server-info | tr -d '[:space:]')
+BASE=$(python3 -c "import json;print(json.load(open('.pbg/server/server-info'))['url'])")
 curl -s "$BASE/api/workspace-manifest"       # state snapshot
 curl -s "$BASE/api/linkage-index"            # navigation graph
 curl -s "$BASE/openapi.json"                 # exact API shapes

@@ -51,6 +51,11 @@ class _BasePathStripMiddleware:
         await self.app(scope, receive, send)
 
 
+# A stop waits this long for open requests before cancelling them. Without a limit uvicorn waits for ever, and an
+# open Claude Code approval (a request held open for the user, lib/claude_mcp.py) would keep a Ctrl-C from ever finishing.
+GRACEFUL_SHUTDOWN_S = 10
+
+
 def serve_fastapi(workspace: Path, port: int, host: str = "127.0.0.1", base_path: str = "") -> int:
     """Boot the FastAPI dashboard app under uvicorn against ``workspace``.
 
@@ -85,7 +90,9 @@ def serve_fastapi(workspace: Path, port: int, host: str = "127.0.0.1", base_path
     # Only probe when VIVA_API_BASE/SMS_API_BASE is explicitly set — a local-only
     # user hasn't opted into remote and shouldn't pay a probe delay. Best-effort:
     # never blocks/raises.
-    if os.environ.get("VIVA_API_BASE") or os.environ.get("SMS_API_BASE"):
+    from vivarium_workbench.lib.sms_api_client import backend_configured
+
+    if backend_configured():
         try:
             from vivarium_workbench.lib.workspace_deps_views import remote_health
             _h = remote_health()
@@ -99,6 +106,20 @@ def serve_fastapi(workspace: Path, port: int, host: str = "127.0.0.1", base_path
                 )
         except Exception as e:  # noqa: BLE001
             print(f"warning: remote sms-api health check failed: {e}", file=sys.stderr)
+
+        # A backend named with --backend-base-url: say which dispatch route its
+        # capabilities give this workspace (best-effort; never blocks or raises).
+        try:
+            from vivarium_workbench.lib.server_capabilities import explicit_backend_profile
+            _p = explicit_backend_profile()
+            if _p is not None and _p["reachable"]:
+                print(f"backend dispatch: {_p['dispatch']} (server v{_p['version']}; "
+                      f"capabilities: {', '.join(_p['capabilities']) or 'none advertised'})")
+            elif _p is not None:
+                print(f"backend dispatch: legacy (capabilities unavailable: {_p['error']})",
+                      file=sys.stderr)
+        except Exception as e:  # noqa: BLE001
+            print(f"warning: backend capability check failed: {e}", file=sys.stderr)
 
         # Start the RemoteLink circuit-breaker probe so a wedged tunnel is
         # detected in the background (~3s probe every 30s) and every sms-api call
@@ -133,6 +154,27 @@ def serve_fastapi(workspace: Path, port: int, host: str = "127.0.0.1", base_path
 
     from vivarium_workbench.lib.workspace_paths import WorkspacePaths
     pbg = WorkspacePaths.load(workspace).pbg
+
+    # Populate the workspace's import-time registries (analyses, composite
+    # generators) in THIS server process by importing its build_core and building
+    # a core once. The run subprocess already does this via <pkg>.core.build_core;
+    # without it here, an analysis that only registers on import of the workspace
+    # package (e.g. a Simularium analysis' ANALYSIS_REGISTRY entry) shows up as
+    # "not in registry" in the Analyses tab even though the run writes its output.
+    # Best-effort — never blocks boot.
+    try:
+        from vivarium_workbench.lib.workspace_paths import add_ws_to_sys_path as _add_ws
+        _add_ws(workspace)
+        _pkg = WorkspacePaths.load(workspace).package
+        _pkg_name = _pkg.name if _pkg else ""
+        if _pkg_name:
+            import importlib
+            _core_mod = importlib.import_module(f"{_pkg_name}.core")
+            if hasattr(_core_mod, "build_core"):
+                _core_mod.build_core()
+    except Exception as e:  # noqa: BLE001
+        print("warning: workspace build_core import failed at startup "
+              f"(analyses may show 'not in registry'): {e}", file=sys.stderr)
 
     # Repair runs left 'running' by a previous crash/restart — never block boot.
     try:
@@ -226,6 +268,13 @@ def serve_fastapi(workspace: Path, port: int, host: str = "127.0.0.1", base_path
     # route needs the prefix there to inject its base-path shim (its bundle calls
     # a root-absolute ``/api/...`` that would otherwise be routed to sms-api).
     app.state.base_path = base_path
+    # Where the server is bound decides where LLM keys may live (lib/ai_auth.storage_mode).
+    app.state.bind_host = host
+    app.state.bind_port = port        # Claude Code reaches the app's own MCP endpoint here (lib/claude_mcp.py)
+    # The chat is on by default only when the server is private to this machine (VIVARIUM_WORKBENCH_CHAT overrides).
+    from vivarium_workbench.lib import ai_auth, csrf
+    ai_auth.configure_default(ai_auth.default_enabled_for_bind(
+        host, proxied=bool(base_path or csrf.is_trust_proxy_via_env(os.environ) or csrf.allowed_origins_via_env(os.environ))))
 
     # Under a base path the ALB forwards the FULL /workbench/... path (no strip),
     # so wrap the app to strip the prefix for route matching AND record it as the
@@ -246,5 +295,6 @@ def serve_fastapi(workspace: Path, port: int, host: str = "127.0.0.1", base_path
     uvicorn.run(
         served, host=host, port=port, log_level="info",
         proxy_headers=True, forwarded_allow_ips="*",
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_S,
     )
     return 0

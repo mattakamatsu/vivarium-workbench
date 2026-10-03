@@ -120,6 +120,11 @@ def _isolate_viva_api_base():
     previous = {k: os.environ.get(k) for k in ("VIVA_API_BASE", "SMS_API_BASE")}
     for k in previous:
         os.environ[k] = UNREACHABLE_VIVA_API_BASE
+    # The explicit name (``serve --backend-base-url``) outranks both aliases and opts a
+    # process into running on that backend: a developer's exported value must never leak
+    # into a test run, and tests that want it set it themselves (monkeypatch).
+    previous["VIVARIUM_WORKBENCH_BACKEND_BASE_URL"] = os.environ.pop(
+        "VIVARIUM_WORKBENCH_BACKEND_BASE_URL", None)
     try:
         yield UNREACHABLE_VIVA_API_BASE
     finally:
@@ -415,3 +420,17 @@ def _restore_composite_spec_registry():
         cs.clear_registry()
         for spec in before.values():
             cs.register(spec)
+
+
+@pytest.fixture(autouse=True)
+def _chat_is_on_by_default_in_tests():
+    """The chat is off until ``serve`` declares the server private (fail closed); most chat tests drive the app
+    directly, as a private server, so they start with it on. tests/test_ai_h2_killswitch.py covers the defaults."""
+    try:
+        from vivarium_workbench.lib import ai_auth
+    except Exception:          # the [chat] extra / package is optional for unrelated tests
+        yield
+        return
+    ai_auth.configure_default(True)
+    yield
+    ai_auth.configure_default(False)

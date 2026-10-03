@@ -7,6 +7,7 @@ lives, the run/render lifecycles, and which companion repo owns which
 transformation — see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). For how the
 dashboard is deployed with a workspace (it's a pip dependency of the workspace,
 run from the workspace venv) see [docs/USAGE.md](docs/USAGE.md).
+The optional built-in AI chat (`[chat]` extra: `lib/ai_{auth,views,tools,chat}.py`, `static/chat*.js`) is documented in [docs/ai-chat.md](docs/ai-chat.md).
 
 ## What this is
 
@@ -15,8 +16,10 @@ workspaces. You point it at a workspace directory (one containing `workspace.yam
 scaffolded from [viva-template](https://github.com/vivarium-collective/viva-template))
 and it serves an interactive dashboard over that workspace's registry, composites,
 studies, investigations, and reports. The dashboard reads and **writes** the
-workspace's files — every action commits to a git branch in the workspace, giving
-a full audit trail.
+workspace's files, committing authoring actions to a git branch in the workspace
+for a git audit trail. (Commit semantics are not yet uniform: catalog
+install/uninstall and study runs currently defer or skip the commit under the
+FastAPI seam — see [docs/ARCHITECTURE-DEEP-DIVE.md](docs/ARCHITECTURE-DEEP-DIVE.md).)
 
 Crucial distinction: this repo is the *server/tooling*; the *data* it operates on
 lives in a separate workspace directory passed via `--workspace`. The workspace is
@@ -141,7 +144,13 @@ behavior, consider both the live and snapshot data sources.
 - **CSRF/origin guard**: every mutating (`POST`/`DELETE`) endpoint calls
   `_csrf_ok()`. Requests with no `Origin` (curl, local CLI) are allowed; a present
   `Origin` must match `Host`. Bypass for tests/tools with
-  `VIVARIUM_WORKBENCH_DISABLE_CSRF=1`.
+  `VIVARIUM_WORKBENCH_DISABLE_CSRF=1`. A loopback-bound, un-proxied server also
+  refuses any `Host` other than `localhost`/`127.0.0.1`/`[::1]` (DNS-rebinding guard,
+  `lib/csrf.is_host_allowed`; extend with `--allowed-host` / `VIVARIUM_WORKBENCH_ALLOWED_HOSTS`).
+- **Request values that become paths**: route them through `lib/path_safety.py`
+  (`plain_name` for study/run/upload names, `resolve_inside` for file references);
+  `tests/test_traversal_sweep.py` walks the OpenAPI schema and fails when a
+  path-like parameter can escape the workspace.
 - **Atomic writes**: use `lib/atomic_io.py` for file writes that must not be seen
   half-written.
 - **JSON serialization**: the server's `_json_default` handles numpy/dataclasses;

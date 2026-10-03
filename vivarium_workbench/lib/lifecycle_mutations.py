@@ -25,21 +25,13 @@ from typing import Any
 import yaml
 
 from vivarium_workbench.lib import investigation_status as _invstatus
+from vivarium_workbench.lib.path_safety import plain_name
 from vivarium_workbench.lib.study_spec import SLUG_RE as _SLUG_RE
 
 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
-
-
-def _investigation_yaml_path(ws_root: Path, inv: str) -> "Path | None":
-    """Resolve investigations/<inv>/investigation.yaml, or None if missing."""
-    for d in _invstatus.iter_iset_dirs(ws_root):
-        if d.name == inv:
-            p = d / "investigation.yaml"
-            return p if p.is_file() else None
-    return None
 
 
 def _sync_parent_investigation(ws_root: Any, study_dir: Any) -> None:
@@ -97,7 +89,7 @@ def decide_proposed_input(ws_root: Path, body: dict) -> "tuple[dict, int]":
     if decision not in ("accept", "decline"):
         return {"error": "decision must be 'accept' or 'decline'"}, 400
 
-    target = _investigation_yaml_path(ws_root, inv)
+    target = _invstatus.investigation_yaml_path(ws_root, inv)
     if target is None:
         return {"error": f"no investigation.yaml for {inv!r}"}, 404
 
@@ -253,7 +245,7 @@ def study_rename(ws_root: Path, body: dict) -> "tuple[dict, int]":
         return {"error": "missing study or new_name"}, 400
     if not _SLUG_RE.match(new_name):
         return {"error": "new_name must be lowercase + dashes"}, 400
-    src = ws_root / "studies" / name
+    src = ws_root / "studies" / plain_name(name, "study name")
     dst = ws_root / "studies" / new_name
     if not src.is_dir():
         return {"error": "study not found"}, 404

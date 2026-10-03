@@ -25,6 +25,7 @@ Run it standalone and browse the auto-generated **Swagger UI**:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 from pathlib import Path
@@ -49,6 +50,7 @@ from vivarium_workbench.lib import session_env
 from vivarium_workbench.lib import session_registry
 from vivarium_workbench.lib.workspace_context import WorkspaceContext
 from vivarium_workbench.lib import csrf as _csrf
+from vivarium_workbench.lib import path_safety as _path_safety
 from vivarium_workbench.lib import source_switch_views as _source_switch_views
 from vivarium_workbench.lib import source_build_views as _source_build_views
 from vivarium_workbench.lib import job_status_views as _job_status_views
@@ -57,6 +59,10 @@ from vivarium_workbench.lib import remote_run_jobs as _remote_run_jobs
 from vivarium_workbench.lib import remote_run_views as _remote_run_views
 from vivarium_workbench.lib import remote_analysis_figures as _remote_analysis_figures
 from vivarium_workbench.lib import auth_views as _auth_views
+from vivarium_workbench.lib import ai_auth as _ai_auth
+from vivarium_workbench.lib import claude_cli as _claude_cli
+from vivarium_workbench.lib import claude_mcp as _claude_mcp
+from vivarium_workbench.lib import ai_views as _ai_views
 from vivarium_workbench.lib import composite_run_views as _cr_views
 from vivarium_workbench.lib import composite_test_run_views as _composite_test_run_views
 from vivarium_workbench.lib import loom_savepoints as _loom_savepoints
@@ -308,6 +314,14 @@ from vivarium_workbench.lib.models import (
     RemoteRunStartResponse,
     # C-state-3e: GitHub device-flow auth (pass-through payload)
     AuthPayload,
+    AiCapabilitiesPayload,
+    AiCredentialsRequest,
+    AiOllamaModelsRequest,
+    AiOkPayload,
+    AiOllamaModelsPayload,
+    AiSelectRequest,
+    AiStatusPayload,
+    ChatTurnRequest,
     # C-state-3f: git-subprocess commit/push routes
     BranchPushRequest,
     BranchPushResponse,
@@ -421,6 +435,50 @@ def get_workspace(request: Request = None) -> Path:
     return get_workspace_context(request).ws_root
 
 
+async def _plain_identifiers(request: Request) -> None:
+    """App-wide guard: every request field that names one directory entry (study, investigation, run id ...)
+    must be a plain name, whichever route it reaches — path, query or top-level JSON body. See
+    ``lib.path_safety.IDENTIFIER_FIELDS``. FastAPI caches the request body, so this does not consume it."""
+    _path_safety.check_identifiers(request.path_params)
+    _path_safety.check_identifiers(request.query_params.multi_items())
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and "json" in request.headers.get("content-type", ""):
+        try:
+            body = await request.json()
+        except ValueError:
+            return  # not JSON: the route's own validation reports it
+        if isinstance(body, dict):
+            _path_safety.check_identifiers(body)
+
+
+def _is_proxied(request: Request) -> bool:
+    """True when the server sits behind a proxy / under a base path (declared by flag, env or prefix)."""
+    return bool(
+        _csrf.is_trust_proxy_via_env(os.environ)
+        or _csrf.allowed_origins_via_env(os.environ)
+        or getattr(request.app.state, "base_path", "")
+    )
+
+
+def _ai_scope(request: Request) -> "tuple[_ai_auth.StorageMode, str | None]":
+    """Where this request's LLM credentials live and the session key that scopes them.
+
+    ``keyring`` only for a loopback bind that is not proxied / under a base path;
+    otherwise per-session ``memory`` (fail closed — see ``ai_auth.storage_mode``).
+    In keyring mode the request's ``Host`` must itself be loopback: the CSRF guard
+    only compares Origin to Host, so a DNS-rebound page (Host == Origin ==
+    attacker's name) would otherwise reach the machine keyring and the LLM spend.
+    """
+    proxied = _is_proxied(request)
+    mode = _ai_auth.storage_mode(getattr(request.app.state, "bind_host", None), proxied=proxied)
+    if mode == "keyring":
+        from urllib.parse import urlsplit
+        raw_host = request.headers.get("host") or ""
+        host = None if "@" in raw_host else urlsplit("//" + raw_host).hostname
+        if host not in _ai_auth.LOCAL_HOSTS:
+            raise APIError(403, "the AI routes are only available from a loopback host (localhost / 127.0.0.1)")
+    return mode, _session_key_of(request)
+
+
 _OPENAPI_TAGS = [
     {
         "name": "Investigations",
@@ -475,6 +533,10 @@ _OPENAPI_TAGS = [
         "description": "GitHub OAuth device-flow authentication.",
     },
     {
+        "name": "AI",
+        "description": "Built-in chat: LLM-provider credentials/model choice and the streaming chat turn (needs the `[chat]` extra).",
+    },
+    {
         "name": "System",
         "description": "Service health, client configuration, workspace info, and the event stream.",
     },
@@ -510,6 +572,10 @@ _READONLY_ALLOWED_MUTATIONS = {
     "/api/source/switch", "/api/source/build-remote", "/api/source/switch-build",
     # GitHub auth (needed to reach the remote / private content)
     "/api/auth/github/start", "/api/auth/github/logout",
+    # built-in chat: provider login + the chat turn (its own mutating calls are
+    # still limited to the routes this filter leaves registered)
+    "/api/ai/credentials", "/api/ai/credentials/{provider}", "/api/ai/select", "/api/ai/ollama-models",
+    "/api/chat/turn",
     # benign UI telemetry
     "/api/click",
     # item 86: non-mutating config computation, same class of usefulness as
@@ -556,6 +622,7 @@ def create_app() -> FastAPI:
             "structured `detail` field)."
         ),
         openapi_tags=_OPENAPI_TAGS,
+        dependencies=[Depends(_plain_identifiers)],
     )
 
     # Compress responses over 1000 bytes (perf): the SPA ships a ~1.2MB JS
@@ -569,6 +636,28 @@ def create_app() -> FastAPI:
     # that don't send `Accept-Encoding: gzip` or for responses under the
     # threshold.
     app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+    # Claude Code (Ask / Agent mode) reaches the workbench's tools through an MCP server mounted here, on the app's
+    # own event loop (lib/claude_mcp.py). Mounted BEFORE the `/{rel:path}` catch-all so it is routed first; its
+    # session manager must run for the lifetime of the app. Absent when the optional `mcp` package is not installed.
+    _mcp = _claude_mcp.build()
+    if _mcp is not None:
+        app.mount(_claude_mcp.MOUNT, _mcp.asgi)
+        _inner_lifespan = app.router.lifespan_context
+
+        @contextlib.asynccontextmanager
+        async def _lifespan(a):
+            async with _inner_lifespan(a):
+                async with _mcp.server.session_manager.run():
+                    try:
+                        yield
+                    finally:
+                        # An open approval holds an MCP request open: answer them and end the Claude processes, or
+                        # a graceful stop waits for them.
+                        _claude_mcp.shutdown()
+                        await _claude_cli.shutdown()
+
+        app.router.lifespan_context = _lifespan
 
     @app.middleware("http")
     async def _csrf_mw(request: Request, call_next):
@@ -718,6 +807,24 @@ def create_app() -> FastAPI:
             exc_info=exc,
         )
         return JSONResponse({"error": "internal server error"}, status_code=500)
+
+    @app.middleware("http")
+    async def _host_mw(request: Request, call_next):
+        """DNS-rebinding guard (``lib.csrf.is_host_allowed``): a loopback-bound, un-proxied server only answers
+        to ``localhost`` / ``127.0.0.1`` / ``[::1]`` (plus ``VIVARIUM_WORKBENCH_ALLOWED_HOSTS``). Registered after
+        the CSRF and session middleware so it runs before them — nothing is routed for a rebound Host."""
+        if not _csrf.is_host_allowed(
+            request.headers.get("host"),
+            bind_host=getattr(request.app.state, "bind_host", None),
+            proxied=_is_proxied(request),
+            extra_hosts=_csrf.allowed_hosts_via_env(os.environ),
+        ):
+            return JSONResponse({
+                "error": "invalid Host header",
+                "hint": "a loopback-bound workbench only answers to localhost / 127.0.0.1 / [::1]; add other "
+                        "names with --allowed-host or VIVARIUM_WORKBENCH_ALLOWED_HOSTS",
+            }, status_code=400)
+        return await call_next(request)
 
     # Registered last so it wraps the CSRF middleware and sees the final status.
     install_request_logging(app)
@@ -2238,6 +2345,8 @@ def create_app() -> FastAPI:
         ``lib.investigation_views.build_investigation_hypotheses``.
         """
         slug = (investigation or inv or name or "").strip()
+        if slug:
+            _path_safety.plain_name(slug, "investigation")
         body = _inv_views.build_investigation_hypotheses(ws, slug)
         return InvestigationHypothesesPayload.model_validate(body)
 
@@ -2495,6 +2604,7 @@ def create_app() -> FastAPI:
         # Traversal guard: no absolute paths, no parent-escape segments.
         if not ref or Path(ref).is_absolute() or ".." in Path(ref).parts:
             return JSONResponse(status_code=400, content={"error": "invalid ref"})
+        _path_safety.resolve_inside(ws, ref, what="ref", suffixes=(".json",))  # not under .git / .pbg
         study_dir = _resolve_study_dir(ws, study)
         fp = _find_config_file(ref, study_dir)
         if fp is None or not fp.is_file():
@@ -4182,6 +4292,12 @@ def create_app() -> FastAPI:
             return Response(status_code=404)
         name = rel or "index.html"
         cache = "no-store" if name.endswith(".html") else "public, max-age=86400"
+        # frontend.css is served with its out-of-bundle font URLs corrected
+        # (``perfetto_ui.fix_stylesheet``); every other file verbatim.
+        body = _perfetto_ui.served_bytes(name, target)
+        if body is not None:
+            return Response(content=body, media_type=_perfetto_ui.mime_for(name),
+                            headers={"Cache-Control": cache})
         return FileResponse(target, media_type=_perfetto_ui.mime_for(name),
                             headers={"Cache-Control": cache})
 
@@ -6641,7 +6757,9 @@ def create_app() -> FastAPI:
           - 404  run or study not found
           - 200  ``{composite, variant_name, study, parameter_overrides}``
         """
-        src = req.source_db or str(ws / ".pbg" / "composite-runs.db")
+        src = (str(_path_safety.resolve_inside(ws, req.source_db, what="source_db", suffixes=(".db",),
+                                               deny_dirs=(".git",)))
+               if req.source_db else str(ws / ".pbg" / "composite-runs.db"))
         body, status = _study_variants.save_run_as_variant(
             ws, run_id=req.run_id, source_db=src, study=req.study, variant_name=req.variant_name)
         return JSONResponse(status_code=status, content=body)
@@ -6808,6 +6926,14 @@ def create_app() -> FastAPI:
         if target != "deployment":
             return JSONResponse(content={"target": target, "ok": True, "reason": "local",
                                          "message": "This workspace runs locally — no push needed."})
+        from vivarium_workbench.lib import remote_pinned as _rp
+        if _rp.uses_viva_v1_dispatch(ws):
+            # The named backend runs the workspace's composites as documents: there is no
+            # cloud image to resolve, but a named-environment run ships the workspace from git.
+            pf = _remote_run.remote_dispatch_preflight(ws)
+            pf["target"] = "deployment"
+            pf["dispatch"] = "viva-v1-document"
+            return JSONResponse(content=pf)
         cloud = _ctr.resolve_cloud_target(ws, {})
         if isinstance(cloud, _ctr.CloudTarget):
             return JSONResponse(content={
@@ -7240,10 +7366,15 @@ def create_app() -> FastAPI:
              summary="Thin-client on-demand status (build, run or analysis phase)")
     def remote_run_poll(
         simulator_id: int = 0,
-        simulation_id: int = 0,
+        # sms-api's integer id, or a /viva/v1 run's own (string) id: the Runs table polls a pending
+        # remote row by whichever id it recorded.
+        simulation_id: Union[int, str] = 0,
         analysis_id: int = 0,
+        run_id: Union[str, None] = None,
     ) -> JSONResponse:
         params: dict = {}
+        if run_id:
+            params["run_id"] = run_id
         if simulation_id:
             params["simulation_id"] = simulation_id
         if simulator_id:
@@ -7255,13 +7386,19 @@ def create_app() -> FastAPI:
 
     @app.get("/api/remote-run-chain-progress", tags=["Runs"],
              summary="Real per-seed aggregate progress for a chain-dispatch campaign")
-    def remote_run_chain_progress(simulation_id: int = 0) -> JSONResponse:
+    def remote_run_chain_progress(
+        simulation_id: int = 0, run_id: Union[str, None] = None,
+    ) -> JSONResponse:
         """Backlog item 6: proxies viva-api's ``GET /simulations/{id}/chain-
         progress`` (real seed succeeded/failed/in-progress counts, PR #257) the
         same way ``/api/remote-run-poll`` proxies plain status. The JS panel
         polls this on a session-status.js-style interval — see
         ``lib.remote_run_views.remote_run_chain_progress`` for the full
-        rationale (polling, not SSE)."""
+        rationale (polling, not SSE). ``run_id`` is a /viva/v1 run's opaque id
+        (``--backend-base-url`` backends); ``simulation_id`` stays the legacy integer."""
+        if run_id:
+            body, status = _remote_run_views.remote_run_chain_progress({"run_id": run_id})
+            return JSONResponse(status_code=status, content=body)
         if not simulation_id:
             return JSONResponse(status_code=400, content={"error": "simulation_id required"})
         body, status = _remote_run_views.remote_run_chain_progress({"simulation_id": simulation_id})
@@ -7305,15 +7442,24 @@ def create_app() -> FastAPI:
 
         200 with the bytes verbatim (``application/json``); 400 bad id; 409 when
         viva-api does not advertise ``viva-v1-trace``; 404 passed through (no such
-        run / no trace yet); 502 viva-api unreachable."""
+        run / no trace yet); 502 viva-api unreachable.
+
+        A 200 carries ``X-Trace-Events: <n>``, the number of non-metadata events,
+        whenever it is known (``remote_trace.count_trace_events``): ``0`` means the
+        run recorded nothing, and the frontend says so instead of opening an empty
+        Perfetto."""
         from vivarium_workbench.lib import remote_trace as _remote_trace
         body, status, filename = _remote_trace.fetch_trace(
             _remote_trace.make_client(), simulation_id=simulation_id,
             composite_run_id=composite_run_id, compose_id=compose_id)
         if isinstance(body, bytes):
+            headers = {"Content-Disposition": f'inline; filename="{filename}"',
+                       "Cache-Control": "no-store"}
+            n_events = _remote_trace.count_trace_events(body)
+            if n_events is not None:
+                headers[_remote_trace.TRACE_EVENTS_HEADER] = str(n_events)
             return Response(content=body, status_code=status, media_type="application/json",
-                            headers={"Content-Disposition": f'inline; filename="{filename}"',
-                                     "Cache-Control": "no-store"})
+                            headers=headers)
         return JSONResponse(status_code=status, content=body)
 
     @app.post("/api/remote-run-pinned-build",tags=["Runs"], status_code=202,
@@ -7463,6 +7609,103 @@ def create_app() -> FastAPI:
         """
         resp, code = _auth_views.auth_orgs()
         return JSONResponse(content=resp, status_code=code)
+
+    # -----------------------------------------------------------------------
+    # AI — provider credentials + model choice for the built-in chat
+    # (docs/ai-chat.md). Logic in lib.ai_views / lib.ai_auth; no route ever
+    # returns a key. Everything but /status answers 503 without the [chat] extra.
+    # -----------------------------------------------------------------------
+
+    @app.get(
+        "/api/ai/status",
+        response_model=AiStatusPayload,
+        tags=["AI"],
+        summary="Chat availability, configured providers, selected model (never a key)",
+    )
+    def ai_status(request: Request) -> dict:
+        mode, session = _ai_scope(request)
+        return _ai_views.ai_status(mode, session)
+
+    @app.get(
+        "/api/ai/capabilities",
+        response_model=AiCapabilitiesPayload,
+        tags=["AI"],
+        summary="What the assistant can reach: read/write operation counts + the exclusion list",
+    )
+    def ai_capabilities(request: Request) -> dict:
+        _ai_scope(request)
+        return _ai_views.ai_capabilities(request.app)
+
+    @app.post(
+        "/api/ai/ollama-models",
+        response_model=AiOllamaModelsPayload,
+        tags=["AI"],
+        summary="The models installed in the user's Ollama server (its /api/tags)",
+    )
+    async def ai_ollama_models(request: Request, body: AiOllamaModelsRequest) -> dict:
+        # A POST on purpose: browsers send ``Origin`` on every cross-site POST, so the CSRF guard refuses a web page
+        # that would otherwise make this server contact a host of its choosing (a GET carries no Origin).
+        mode, session = _ai_scope(request)
+        return await _ai_views.ai_ollama_models(body.base_url, mode, session)
+
+    @app.post(
+        "/api/ai/credentials",
+        response_model=AiOkPayload,
+        tags=["AI"],
+        summary="Verify (one real 1-token request) then store a provider key; select it",
+    )
+    async def ai_save_credentials(body: AiCredentialsRequest, request: Request) -> dict:
+        mode, session = _ai_scope(request)
+        return await _ai_views.ai_save_credentials(body, mode, session)
+
+    @app.delete(
+        "/api/ai/credentials/{provider}",
+        response_model=AiOkPayload,
+        tags=["AI"],
+        summary="Forget a saved provider key",
+    )
+    def ai_delete_credentials(provider: str, request: Request) -> dict:
+        mode, session = _ai_scope(request)
+        return _ai_views.ai_delete_credentials(provider, mode, session)
+
+    @app.post(
+        "/api/ai/select",
+        response_model=AiOkPayload,
+        tags=["AI"],
+        summary="Switch the chat's provider/model",
+    )
+    def ai_select(body: AiSelectRequest, request: Request) -> dict:
+        mode, session = _ai_scope(request)
+        return _ai_views.ai_select(body, mode, session)
+
+    @app.post(
+        "/api/chat/turn",
+        tags=["AI"],
+        summary="One stateless chat turn, streamed as NDJSON (see lib/ai_chat.py)",
+        response_class=StreamingResponse,
+    )
+    def chat_turn(body: ChatTurnRequest, request: Request,
+                  ws: Path = Depends(get_workspace)) -> StreamingResponse:
+        """Continue (``prompt``) or resume (``deferred_results``) a chat. The
+        browser holds the transcript; every non-GET the model attempts pauses as
+        an ``approval-required`` frame until the user answers. Preflight errors
+        (503 no extra, 409 no provider/credentials, 422 bad request) are plain
+        JSON envelopes, sent before any streaming starts."""
+        _ai_auth.require_chat()
+        from vivarium_workbench.lib import ai_chat   # needs the [chat] extra
+        mode, session = _ai_scope(request)
+        turn = ai_chat.prepare_turn(request.app, body, ws, mode, session)
+
+        async def frames():
+            async for frame in turn.frames():
+                yield json.dumps(frame, separators=(",", ":"), default=str) + "\n"
+
+        # `Content-Encoding: identity` opts out of GZipMiddleware, which would
+        # otherwise buffer small NDJSON chunks and stall the live token stream.
+        return StreamingResponse(
+            frames(), media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-store", "Content-Encoding": "identity",
+                     "X-Accel-Buffering": "no"})
 
     # -----------------------------------------------------------------------
     # Git — subprocess commit/push WRITE routes (2 POSTs)
@@ -8267,6 +8510,8 @@ def create_app() -> FastAPI:
         if ".." in rel.split("/"):
             return Response(status_code=403)
         target = _static_serving.resolve_asset(ws, rel)
+        if target is None:
+            return Response(status_code=404)
         return _serve_static_file(target, rel)
 
     if _readonly_enabled():

@@ -7,7 +7,7 @@ export type RemoteJobStatus = 'unknown' | 'waiting' | 'pending' | 'queued' | 'ru
 
 export interface RemoteOrigin {
   deployment: string;
-  simulation_id: number;
+  simulation_id: number | string;
   experiment_id: string | null;
   backend: string | null;
   s3_uri: string | null;
@@ -32,6 +32,7 @@ export interface SimRow {
   completed_at: number | null;
   db_path: string | null;
   store_path: string | null;
+  ran_on: string | null;
   emitter: string | null;
   emitter_type: string | null;
   studies: (StudyRef | string)[];
