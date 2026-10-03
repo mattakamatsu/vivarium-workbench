@@ -532,6 +532,15 @@ def lint(view: dict, study_tests: Optional[list[dict]] = None) -> list[dict]:
 
 # -- Canvas page -----------------------------------------------------------------
 
+def _board_image(store: ms.Store, board: str, shape_id: str) -> Optional[str]:
+    """A Roam-canvas image cached under ``assets/boards/<board>/<shape id>.*``
+    (downloaded once; the Roam URL carries a token), workspace-relative — or None."""
+    bdir = store.root / "assets" / "boards" / board
+    name = str(shape_id).split(":", 1)[-1]
+    local = next(iter(sorted(bdir.glob(name + ".*"))), None) if bdir.is_dir() else None
+    return str(local.relative_to(store.root.parent)) if local else None
+
+
 def canvas_view(store: Store, board: Optional[str] = None) -> dict:
     cdir = store.root / "canvas"
     files = sorted(cdir.glob("*.json")) if cdir.is_dir() else []
@@ -589,9 +598,10 @@ def canvas_view(store: Store, board: Optional[str] = None) -> dict:
                        "x": t["x"], "y": t["y"], "text": t.get("text"), "size": t.get("size"),
                        "w": None if t.get("autoSize", True) else t.get("w")})
     for i in data.get("images", []):
+        src = i.get("src") or _board_image(store, path.stem, i["shapeId"])
         shapes.append({"kind": "image", "shape": i["shapeId"], "page": i.get("page"),
                        "x": i["x"], "y": i["y"], "w": i["w"], "h": i["h"], "text": i.get("name"),
-                       "path": i.get("src"), "url": None if i.get("src") else remote.get(i["shapeId"])})
+                       "path": src, "url": None if src else remote.get(i["shapeId"])})
     for sp in data.get("subpages", []):
         shapes.append({"kind": "portal", "shape": sp["shapeId"], "page": sp.get("page"),
                        "x": sp["x"], "y": sp["y"], "w": sp.get("w", 380), "h": sp.get("h", 260),

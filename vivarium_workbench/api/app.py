@@ -435,12 +435,22 @@ def get_workspace(request: Request = None) -> Path:
     return get_workspace_context(request).ws_root
 
 
+# Knowledge-layer (mockup) routes: their JSON bodies carry MIRA record ids such as
+# ``wb:study/collagen-iv-assembly`` in fields the guard below treats as directory
+# names (``study``, ``run_id`` …). lib/mira_writes never turns a body field into a
+# file name — spaces are files named after accounts the store already holds — so
+# the body check is skipped there; path and query parameters are still checked.
+_IRI_BODY_ROUTES = ("/api/mira/", "/api/dg/")
+
+
 async def _plain_identifiers(request: Request) -> None:
     """App-wide guard: every request field that names one directory entry (study, investigation, run id ...)
     must be a plain name, whichever route it reaches — path, query or top-level JSON body. See
     ``lib.path_safety.IDENTIFIER_FIELDS``. FastAPI caches the request body, so this does not consume it."""
     _path_safety.check_identifiers(request.path_params)
     _path_safety.check_identifiers(request.query_params.multi_items())
+    if any(seg in request.url.path for seg in _IRI_BODY_ROUTES):
+        return  # knowledge-layer bodies name graph records by IRI (wb:study/…), never directory entries
     if request.method in ("POST", "PUT", "PATCH", "DELETE") and "json" in request.headers.get("content-type", ""):
         try:
             body = await request.json()

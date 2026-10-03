@@ -181,6 +181,26 @@ def test_canvas_view_pages_and_joins(ws: Path) -> None:
     assert next(s for s in c["shapes"] if s["kind"] == "portal")["target"] == "Sub"
 
 
+def test_canvas_images_prefer_the_cached_file(ws: Path) -> None:
+    """A Roam-canvas image cached under assets/boards/<board>/<shape id>.* is served
+    from the workspace; one that is not cached keeps its (tokenised) remote URL."""
+    root = ws / "mira"
+    board = json.loads((root / "canvas" / "board.json").read_text())
+    board["images"] = [
+        {"shapeId": "shape:cached", "name": "sketch.png", "x": 0, "y": 0, "w": 10, "h": 10, "page": "Top"},
+        {"shapeId": "shape:remote", "name": "tldrawFile", "x": 0, "y": 0, "w": 10, "h": 10, "page": "Top"},
+    ]
+    (root / "canvas" / "board.json").write_text(json.dumps(board))
+    (root / "assets" / "boards" / "board").mkdir(parents=True)
+    (root / "assets" / "boards" / "board" / "cached.png").write_bytes(b"\x89PNG")
+    (root / "assets" / "remote.json").write_text(json.dumps({"shape:remote": "https://files.example/r?token=x"}))
+    images = {s["shape"]: s for s in kv.build(ws, "canvas")["shapes"] if s["kind"] == "image"}
+    assert images["shape:cached"]["path"] == "mira/assets/boards/board/cached.png"
+    assert images["shape:cached"]["url"] is None
+    assert images["shape:remote"]["path"] is None
+    assert images["shape:remote"]["url"] == "https://files.example/r?token=x"
+
+
 def test_routes_serve_the_views(ws: Path, tmp_path: Path) -> None:
     app = create_app()
     app.dependency_overrides[get_workspace] = lambda: ws

@@ -256,6 +256,8 @@ A board is pinned like a graph source: `canvas/<board>.json` records shapes, pos
 
 **Two sources for one board.** A Roam canvas is read through the Discourse Graphs MCP server (`canvas_read`); an offline tldraw file is read directly (`lib/tldraw_board.py`: a `.tldraw` file is a zip around a SQLite table of tldraw records). They are merged page by page: a page comes from the Roam canvas when it has shapes there, and pages the canvas leaves empty, or does not have, come from the offline file, keeping their nesting. Each page says where it came from. On the lumenoid board that fills 14 pages (Cells and its seven aspects, lumen and its two, three aspects of the whole lumenoid) and their images.
 
+**Images.** Roam file URLs carry access tokens, so the images on the Roam canvas pages are downloaded once (Matt's go-ahead, 2026-10-03) and cached under `assets/boards/<board>/`, named by shape id, as figures are under `assets/figures/`; the canvas view serves the cached file and falls back to the remote URL only when there is none. The offline board's embedded images are written to the same place. Both directories and `remote.json` are git-ignored.
+
 **Board nodes join the local graph.** A node box on the offline board carries its kind and a triage glyph (☐ candidate, ✅ to formalize, 🔗 already in the graph). Claim, hypothesis and issue boxes become candidate records; an evidence card already in the graph becomes a stub of that node, keyed by its graph uid, with the figure that sits inside the card; labelled `supports` arrows become reified relations. So a board claim has a support tier before it is ever formalized. Gap and warning boxes stay board-only shapes.
 
 ### 5.4 MIRA store
@@ -289,7 +291,7 @@ When there is no figure the card says why (paywalled with no open copy; free to 
 |---|---|---|
 | store, read side | loads `mira/` JSON-LD; merges overlays; indexes nodes and reified relations; computes tiers, lint, bindings, canvas joins | |
 | store, write side | `propose`, `revise`, `submit`, `promote`, `dg/write`; batch validation; hash-chained log; stale-write detection | `pin`, `push` |
-| data | the basement-membrane MIRA export (231 records); 19 evidence nodes pulled from the graph with their blocks (12 have a figure, 13 figures); the Roam canvas read through the MCP server; the offline tldraw board (19 pages, 68 node boxes, 17 images); a SHACL run (229 results, 0 unexpected) | |
+| data | the basement-membrane MIRA export (231 records); 19 evidence nodes pulled from the graph with their blocks (12 have a figure, 13 figures); the Roam canvas read through the MCP server, its four images cached; the offline tldraw board (19 pages, 68 node boxes, 17 images); a SHACL run (229 results, 0 unexpected) | |
 | agents | accounts in the store; every scripted call goes through the real API | the agents themselves are a script; their records are marked `wb:demo` |
 | people | accept and reject are real writes | identity is `git config user.name` |
 | graph sync | pin time read from the export; one staleness check run by hand (a single datalog query for blocks under the root edited after the pin: 0 on 2026-10-02) | the *Pull* and *Re-read board* buttons |

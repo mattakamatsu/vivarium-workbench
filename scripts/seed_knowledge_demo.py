@@ -16,6 +16,9 @@ Assembles, from files kept outside this repository:
                                       because those URLs carry access tokens)
       figures/ (optional)           → assets/figures/      (cached figure files; a cached
                                       file wins over the remote URL)
+      boards/<board>/ (optional)    → assets/boards/<board>/ (cached images of the Roam
+                                      canvas pages, named by shape id; a cached file wins
+                                      over the remote URL in remote-board-images.json)
   * a clone of MIRA-science/schema  → context.jsonld, shapes/mira.shacl, and a
     SHACL run written to validation.json (needs rdflib + pyshacl; skipped without)
 
@@ -100,6 +103,13 @@ def main() -> int:
         for src in sorted((demo / "figures").iterdir()):
             if src.is_file():
                 shutil.copyfile(src, root / "assets" / "figures" / src.name)
+    # images of the Roam canvas pages, cached by shape id (downloaded once from the graph)
+    if (demo / "boards").is_dir():
+        for bdir in sorted(p for p in (demo / "boards").iterdir() if p.is_dir()):
+            (root / "assets" / "boards" / bdir.name).mkdir(parents=True, exist_ok=True)
+            for src in sorted(bdir.iterdir()):
+                if src.is_file():
+                    shutil.copyfile(src, root / "assets" / "boards" / bdir.name / src.name)
 
     # 2. local graph; charts that live outside the workspace are copied in.
     #    A reseed starts the writable side over unless --keep-writes is given.
