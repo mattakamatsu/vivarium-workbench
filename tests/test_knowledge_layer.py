@@ -202,6 +202,7 @@ GRAMMAR = {"nodeTypes": [
     {"id": "EvdType", "name": "Evidence", "abbr": "EVD", "color": "#fb1313", "mira": "Evidence"},
     {"id": "ResType", "name": "Result", "abbr": "RES", "color": "#d92020", "mira": "Evidence"},
     {"id": "ClaimType", "name": "Claim", "abbr": "CLM", "color": "#7da13e", "mira": "Claim"},
+    {"id": "HypType", "name": "Hypothesis", "abbr": "HYP", "color": "#1dd743", "mira": "Claim"},
     {"id": "QueType", "name": "Question", "abbr": "QUE", "color": "#ecc609", "mira": "Question"},
     {"id": "IssType", "name": "Issue", "abbr": "REQ", "color": "#006eff", "mira": "Request"},
 ]}
@@ -365,6 +366,7 @@ RELATIONS = [
     {"label": "Supports", "kind": "supports", "from": ["Evidence", "Result"], "to": ["Claim"]},
     {"label": "Opposes", "kind": "opposes", "from": ["Evidence", "Result"], "to": ["Claim"]},
     {"label": "Informs", "kind": "informs", "from": ["Evidence", "Result"], "to": ["Question"]},
+    {"label": "Addresses", "kind": "addresses", "from": ["Claim", "Hypothesis"], "to": ["Question"], "local": True},
 ]
 BOT, BOT2, PAT = "wb:account/bot", "wb:account/bot2", "wb:account/pat"
 
@@ -457,6 +459,11 @@ def test_the_boundary_refuses_a_bad_batch_whole(ws_rw: Path) -> None:
     assert mw.tx_rows(ws_rw / "mira")[-1]["op"] == "refused"              # but the refusal is on the log
     # informs to an open choice (a Question with no graph node type) is allowed
     assert mw.write_node(ws_rw, _res(bears_on=[{"kind": "informs", "to": "ex:open"}]))["ok"]
+    # a hypothesis may address a question (MIRA's own relation, local to this store)
+    hyp = {"actor": BOT, "space": "scratch", "type": "HYP", "id": "wb:hyp/h1", "text": "the network is sub-percolated",
+           "bears_on": [{"kind": "addresses", "to": "ex:open"}]}
+    assert mw.write_node(ws_rw, hyp)["written"] == ["wb:hyp/h1", "wb:hyp/h1/rel1"]
+    assert _refused(mw.write_node, ws_rw, {**hyp, "id": "wb:hyp/h2", "bears_on": [{"kind": "addresses", "to": "ex:solid"}]}).payload["errors"][0]["rule"] == "V5"
     # a result in the shared graph names its study and run
     r = _refused(mw.write_node, ws_rw, {"actor": BOT, "space": "shared", "type": "RES", "id": "wb:res/bare", "text": "x"})
     assert {e["rule"] for e in r.payload["errors"]} == {"V6"}

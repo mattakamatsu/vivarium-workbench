@@ -14,6 +14,8 @@ Assembles, from files kept outside this repository:
                                       figures and context for evidence nodes)
       remote-figures.json (optional)→ assets/remote.json   (figure id → URL; git-ignored,
                                       because those URLs carry access tokens)
+      figures/ (optional)           → assets/figures/      (cached figure files; a cached
+                                      file wins over the remote URL)
   * a clone of MIRA-science/schema  → context.jsonld, shapes/mira.shacl, and a
     SHACL run written to validation.json (needs rdflib + pyshacl; skipped without)
 
@@ -92,6 +94,12 @@ def main() -> int:
 
     for src in a.asset:
         shutil.copyfile(src.expanduser(), root / "assets" / src.name)
+    # figure files cached beside the demo inputs (downloaded once from the graph)
+    if (demo / "figures").is_dir():
+        (root / "assets" / "figures").mkdir(parents=True, exist_ok=True)
+        for src in sorted((demo / "figures").iterdir()):
+            if src.is_file():
+                shutil.copyfile(src, root / "assets" / "figures" / src.name)
 
     # 2. local graph; charts that live outside the workspace are copied in.
     #    A reseed starts the writable side over unless --keep-writes is given.
