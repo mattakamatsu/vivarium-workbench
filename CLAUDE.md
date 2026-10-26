@@ -8,6 +8,7 @@ transformation — see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). For how the
 dashboard is deployed with a workspace (it's a pip dependency of the workspace,
 run from the workspace venv) see [docs/USAGE.md](docs/USAGE.md).
 The optional built-in AI chat (`[chat]` extra: `lib/ai_{auth,views,tools,chat}.py`, `static/chat*.js`) is documented in [docs/ai-chat.md](docs/ai-chat.md).
+The knowledge-layer **mockup** on this branch (`lib/mira_*.py`, `lib/knowledge_views.py`, `lib/tldraw_board.py`, `static/knowledge.*`, the Knowledge rail pages) is illustrative, not production: read [docs/knowledge-layer/README.md](docs/knowledge-layer/README.md) for what works, what is a stand-in (`MOCKUP:` comments) and the proposed roadmap before building on it.
 
 ## What this is
 

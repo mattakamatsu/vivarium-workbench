@@ -66,3 +66,10 @@ This file provides essential, high-signal guidance for AI agents working in the 
 - **`kubectl`**: Any time kubectl is needed for any sort of k8s operation, details on which KUBECONFIG file to use for each k8s namespace can be found in ~/.zshrc under the `stanford` function therein:
     - `stanford`: when run (no args), KUBECONFIG is set to the correct one for the `sms-api-stanford` namespace (corresponding stack: `smscdk`)
     - `stanford test`: when run (`test` arg), KUBECONFIG is set to the correct one for the `sms-api-stanford-test` namespace (corresponding stack: `smsvpctest`)
+
+## Knowledge layer (illustrative mockup)
+
+- This branch carries a knowledge-layer **mockup**: a workspace MIRA store (`<workspace>/mira/`), a local discourse graph with a propose → accept gate, and the Graph / Spec / Canvas / MIRA store pages (`lib/mira_*.py`, `lib/knowledge_views.py`, `lib/tldraw_board.py`, `static/knowledge.*`).
+- **Read [`docs/knowledge-layer/README.md`](docs/knowledge-layer/README.md) first.** It says what works, what is a stand-in, what only works locally, and the proposed roadmap. Code marked `MOCKUP:` is a stand-in; do not build on it as if it were production.
+- Accepting or rejecting a candidate (`POST /api/mira/promote`) is a human gate; the in-app assistant cannot call it.
+- The evidence and claim checks the layer follows are in [`docs/knowledge-layer/skills/`](docs/knowledge-layer/skills/README.md).
