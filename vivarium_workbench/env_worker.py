@@ -98,7 +98,7 @@ _CAPABILITIES = ["initialize", "ping", "list_generators", "registry_catalog",
                  "scaffold_template", "authoring_validate", "authoring_create",
                  "viz_classes", "resolve_composite_state", "config_to_composite", "observables",
                  "study_readout_check", "attach_process_docs", "discover_composites", "composites_full",
-                 "validate_generated_visualization", "study_precheck", "run_study_analyses", "run_study", "run_investigation_analysis", "viz_class_inputs", "render_viz_doc", "viz_preview", "report_core_snapshot", "reexport_map", "data_sources_provider", "analysis_viewers", "shutdown"]
+                 "validate_generated_visualization", "study_precheck", "run_study_analyses", "run_study", "run_investigation_analysis", "viz_class_inputs", "render_viz_doc", "viz_preview", "report_core_snapshot", "reexport_map", "data_sources_provider", "analysis_viewers", "find_candidates", "shutdown"]
 
 _FRAMEWORK_PKGS = {
     "process_bigraph", "bigraph_schema", "bigraph_viz",
@@ -294,14 +294,21 @@ def _registry_catalog() -> dict:
         except Exception:
             pass
         seen_classes[cls_id] = len(processes)
-        processes.append({
+        _rec = {
             "name": name, "address": addr, "kind": kind,
             "schema_preview": schema_preview, "aliases": [], "source": source,
             "description": description,
             "config_schema": config_schema,
             "inputs": inputs_schema,
             "outputs": outputs_schema,
-        })
+        }
+        if kind in ("process", "step"):
+            try:
+                from vivarium_workbench.lib.contract_catalog import contract_audit_payload
+                _rec["contract_audit"] = contract_audit_payload(core, name)
+            except Exception:  # noqa: BLE001 - contract audit must never break the catalog
+                _rec["contract_audit"] = {"status": "error"}
+        processes.append(_rec)
     # Also surface WORKSPACE-owned vivarium-bridge processes — vivarium-core
     # Steps injected into the WCM engine via the ecoli topology bridge
     # (registered in ecoli.processes.process_registry), NOT the pbg core. e.g.
@@ -984,6 +991,16 @@ def _attach_process_docs(doc, get_core=None):
                             node["config"] = _pd_config_sanitize(loaded)
                     except Exception:  # noqa: BLE001
                         pass
+                # Human-facing timestep label: the author's declared form
+                # ("1 min") with canonical seconds available for a tooltip.
+                # Guarded so a step (no interval) or an older core is never a crash.
+                if "interval" in node and "interval_label" not in node:
+                    try:
+                        from bigraph_schema.units import format_time_interval
+                        node["interval_label"] = format_time_interval(
+                            float(node["interval"]), node.get("interval_units"))
+                    except Exception:  # noqa: BLE001
+                        pass
                 if "_contract" not in node:
                     try:
                         contract = _pd_contract_for_node(node, parent, key, get_core)
@@ -1220,6 +1237,73 @@ def _resolve_composite_state(params: dict) -> dict:
     except Exception as e:  # noqa: BLE001
         out = {"__build_error__": str(e)}
     return out
+
+
+def _composite_contract_audit(params: dict) -> dict:
+    """Real composite-level contract audit (Phase 1 per-process roll-up + Phase 2
+    wiring/interface audit) for the composite ``ref``/``id``.
+
+    Builds the composite's core + a live ``Composite`` (so ``process_paths``
+    carries resolved port-type schemas and wiring), then delegates to
+    :func:`vivarium_workbench.lib.composite_audit.audit_composite`. Runs here in
+    the warm worker because it needs ``build_core`` / ``apply_core_extensions``.
+
+    Returns the audit dict (``{status, grade, processes, wiring, ...}``) with the
+    ``id`` echoed; degrades to ``{"status": "unavailable", "notice": ...}`` for
+    an unresolvable id or a build failure — never raises."""
+    ref = (params or {}).get("ref") or (params or {}).get("id")
+    raw_ov = (params or {}).get("overrides") or {}
+    if _workspace and _workspace not in sys.path:
+        sys.path.insert(0, _workspace)
+    _import_workspace_package(_workspace)
+
+    def _done(audit: dict) -> dict:
+        audit = dict(audit or {})
+        audit["id"] = ref
+        return audit
+
+    try:
+        from bigraph_schema import allocate_core
+        from process_bigraph import Composite
+        from vivarium_workbench.lib.composite_audit import audit_composite
+    except Exception as e:  # noqa: BLE001 — bigraph-schema too old / import error
+        return _done({"status": "unavailable",
+                      "notice": f"contract-audit machinery unavailable: {e}"})
+
+    core = None
+    comp = None
+    # --- Generator composite (preferred: carries core_extensions) ---
+    try:
+        from process_bigraph.composite_generator import (
+            _REGISTRY, apply_core_extensions, build_generator,
+        )
+        _ensure_generators_discovered()
+        entry = _REGISTRY.get(ref)
+        if entry is not None:
+            overrides = ({k: v for k, v in raw_ov.items() if k in (entry.parameters or {})}
+                         if isinstance(raw_ov, dict) else {})
+            core = apply_core_extensions(entry, allocate_core())
+            comp = Composite({"state": build_generator(entry, overrides or None)}, core=core)
+    except Exception as e:  # noqa: BLE001
+        return _done({"status": "unavailable", "notice": f"composite build failed: {e}"})
+
+    # --- Static composite spec (<pkg>.composites.<stem>) ---
+    if comp is None:
+        try:
+            package_name, _pkgs, _ws = _workspace_meta(_workspace)
+            core = __import__(f"{package_name}.core", fromlist=["build_core"]).build_core()
+            from vivarium_workbench.lib.composite_resolve import resolve_composite
+            from pathlib import Path as _Path
+            resolved = resolve_composite(_Path(_workspace), ref, raw_ov or None)
+            state = (resolved or {}).get("state")
+            if not state:
+                return _done({"status": "unavailable",
+                              "notice": "composite id not resolvable to a built state"})
+            comp = Composite({"state": state}, core=core)
+        except Exception as e:  # noqa: BLE001
+            return _done({"status": "unavailable", "notice": f"composite build failed: {e}"})
+
+    return _done(audit_composite(core, comp))
 
 
 def _resolve_inner_composite_state(params: dict) -> dict:
@@ -1496,6 +1580,25 @@ def _discover_composites() -> dict:
         merged = {}
     for gid, entry in merged.items():
         if isinstance(entry, dict) and entry.get("kind") == "generator":
+            # Count the composite's own process/step nodes (excluding the emitter)
+            # by building its doc from the registry spec — the generator just
+            # returns the node dict, so this doesn't instantiate the processes.
+            # Self-contained + guarded: None on any failure.
+            n_proc = None
+            try:
+                from process_bigraph.composite_generator import (
+                    _REGISTRY as _REG, build_generator as _bg,
+                )
+                _spec = _REG.get(gid)
+                if _spec is not None:
+                    doc = _bg(_spec) or {}
+                    n_proc = sum(
+                        1 for v in doc.values()
+                        if isinstance(v, dict) and v.get("_type") in ("process", "step")
+                        and "Emitter" not in str(v.get("address") or "")
+                    )
+            except Exception:  # noqa: BLE001 — never block discovery on the count
+                n_proc = None
             out[gid] = {
                 "name": entry.get("name"),
                 "description": entry.get("description", ""),
@@ -1503,12 +1606,19 @@ def _discover_composites() -> dict:
                 "module": entry.get("module"),
                 "default_n_steps": entry.get("default_n_steps"),
                 "visualizations": list(entry.get("visualizations") or []),
+                # Modeling-provenance metadata (process-bigraph methods/fidelity)
+                # so the HTTP process can report how a composite is built + its
+                # fidelity without importing @composite_generator modules.
+                "methods": list(entry.get("methods") or []),
+                "fidelity": entry.get("fidelity") or "",
+                "n_processes": n_proc,
             }
     # Belt-and-suspenders: any registry key discover_all missed (mirrors the old
     # known_composite_ids direct-registry union).
     for gid in reg_keys:
         out.setdefault(gid, {"name": None, "description": "", "parameters": {},
-                             "module": None, "default_n_steps": None, "visualizations": []})
+                             "module": None, "default_n_steps": None, "visualizations": [],
+                             "methods": [], "fidelity": ""})
     return {"generators": out}
 
 
@@ -2164,10 +2274,26 @@ def _run_study(params: dict) -> dict:
                 #     {"error": "run failed", "status": 502}
                 # and nothing else -- the traceback was three feet away in the
                 # response dict, under a key nobody read.
-                for key in ("traceback", "stderr", "stdout"):
+                #
+                # This list names EVERY diagnostic key the producer
+                # (composite_subprocess) ships on a 4xx/5xx — stderr/stdout/
+                # traceback plus the truncation-guard trio detail/
+                # recorded_steps/expected_steps and the partial results dict
+                # (#1275). test_launch_carries_stderr parses the producer's own
+                # failure-return keys and fails the moment one is dropped here,
+                # so a new diagnostic added on the producing side is a failing
+                # test on the consuming side rather than a silent drop.
+                #
+                # String diagnostics (tracebacks, logs) are tail-bounded so a
+                # multi-megabyte log can't be carried in a JSONB task record;
+                # scalar/structured diagnostics (step counts, the partial
+                # results dict) are small and pass through unchanged.
+                _diag_keys = ("traceback", "stderr", "stdout", "detail", "recorded_steps", "expected_steps", "results")  # noqa: E501
+                for key in _diag_keys:
                     text = resp.get(key)
                     if text:
-                        entry[key] = str(text)[-_LAUNCH_OUTPUT_TAIL:]
+                        entry[key] = (str(text)[-_LAUNCH_OUTPUT_TAIL:]
+                                      if isinstance(text, str) else text)
             result["errors"].append(entry)
         if run_id:
             run_ids.append(run_id)
@@ -3046,6 +3172,40 @@ def _list_generators() -> dict:
 
 
 _WS_CORE: dict = {}
+# Per-package cores for running a registry process that belongs to an INSTALLED
+# package other than the served workspace (the registry lists processes from every
+# installed package, but each package registers its OWN custom port types — e.g.
+# viva_munk's `pymunk_agent` — in its own build_core). Keyed by top-level package.
+_PKG_CORES: dict = {}
+
+try:
+    from bigraph_schema.matching import find_candidates as _find_candidates_impl
+    from bigraph_schema.schema import Site as _Site
+    FIND_CANDIDATES_AVAILABLE = True
+except Exception:  # noqa: BLE001 - workspace env may predate bigraph-schema 1.7.0
+    FIND_CANDIDATES_AVAILABLE = False
+
+
+def _find_candidates(params):
+    """Processes whose declared contract fits a requested face literal.
+    params: {"inputs": {port: type}, "outputs": {port: type}}. Returns
+    {"status","candidates":[{address,match,over_provides,fails}]}. Face-literal
+    only (contract_registry/open-Sites not surfaced yet)."""
+    if not FIND_CANDIDATES_AVAILABLE:
+        return {"status": "unavailable", "candidates": []}
+    try:
+        inputs = dict((params or {}).get("inputs") or {})
+        outputs = dict((params or {}).get("outputs") or {})
+        core = _get_workspace_core()
+        # A raw-dict _sort yields a None hole; the link schema must be resolved via core.access.
+        link = core.access({"_type": "link", "_inputs": inputs, "_outputs": outputs})
+        results = _find_candidates_impl(core, _Site(_sort=link))
+        candidates = [{"address": r.address, "match": r.match,
+                       "over_provides": list(getattr(r, "over_provides", []) or []),
+                       "fails": list(getattr(r, "fails", []) or [])} for r in results]
+        return {"status": "ok", "candidates": candidates}
+    except Exception as error:  # noqa: BLE001 - never 500 the worker
+        return {"status": "error", "error": str(error), "candidates": []}
 
 
 def _get_workspace_core():
@@ -3058,6 +3218,40 @@ def _get_workspace_core():
     mod = __import__(f"{package_name}.core", fromlist=["build_core"])
     _WS_CORE["c"] = mod.build_core()
     return _WS_CORE["c"]
+
+
+def _core_for_package(pkg: str):
+    """Return the core to run a process whose address starts with ``pkg``.
+
+    The registry lists processes from every installed package, but each package
+    registers its OWN custom port types in its own ``build_core`` (e.g.
+    ``viva_munk`` registers ``pymunk_agent``, used as ``map[pymunk_agent]``). The
+    served workspace's core only has the served package's types, so running a
+    process from another installed package fails to parse its ports ("cannot
+    resolve type"). Build + cache that package's own core and run against it.
+
+    Falls back to the served workspace core when ``pkg`` is the served package,
+    is empty, or has no importable ``<pkg>.core.build_core``.
+    """
+    if not pkg:
+        return _get_workspace_core()
+    try:
+        served_pkg, _p, _w = _workspace_meta(_workspace)
+    except Exception:
+        served_pkg = None
+    if pkg == served_pkg:
+        return _get_workspace_core()
+    if pkg in _PKG_CORES:
+        return _PKG_CORES[pkg]
+    try:
+        mod = __import__(f"{pkg}.core", fromlist=["build_core"])
+        core = mod.build_core()
+        _PKG_CORES[pkg] = core
+        return core
+    except Exception:
+        # No package core (or it failed) — fall back to the served core; the run
+        # may still fail, but no worse than before and with the same diagnostics.
+        return _get_workspace_core()
 
 
 def _json_safe(obj):
@@ -3845,7 +4039,9 @@ def _run_process(params: dict) -> dict:
     interval = p.get("interval")
 
     try:
-        core = _get_workspace_core()
+        # Use the process's OWN package core so its custom port types resolve,
+        # even when it belongs to an installed package other than the served one.
+        core = _core_for_package(address.split(".")[0] if address else "")
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "stage": "core", "error": f"build_core failed: {e}"}
     if core is None:
@@ -4131,6 +4327,8 @@ def _handle(method: str, params: dict) -> dict:
         return _resolve_composite_state(params)
     if method == "config_to_composite":
         return _config_to_composite(params)
+    if method == "composite_contract_audit":
+        return _composite_contract_audit(params)
     if method == "resolve_inner_composite_state":
         return _resolve_inner_composite_state(params)
     if method == "observables":
@@ -4167,6 +4365,8 @@ def _handle(method: str, params: dict) -> dict:
         return _data_sources_provider(params)
     if method == "analysis_viewers":
         return _analysis_viewers(params)
+    if method == "find_candidates":
+        return _find_candidates(params)
     if method == "install_modules":
         # Runtime provisioning: the workbench pushes the workspace's declared
         # module install specs so composites that reference them can register

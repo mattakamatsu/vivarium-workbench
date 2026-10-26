@@ -1,14 +1,14 @@
 """Investigation-detail view builders extracted from server.py.
 
 These are the ``ws_root``-parameterised public builders for the 4
-investigation-detail read-only routes ported in Phase A, Batch 2.  The legacy
-``server.py`` handlers now delegate to these functions (thin shims), so there
-is one implementation shared by both the stdlib server and the FastAPI seam.
+investigation-detail read-only routes ported in Phase A, Batch 2.  The FastAPI
+seam (``api/app.py``) calls these builders directly; ``server.py`` no longer has
+the handlers.
 
-``investigation-rigor`` is intentionally NOT ported here: it depends on the
-per-study run-merging loader (``server._study_detail_spec`` merges runs.db +
-reconciles simulation_set), which ``viva_superpowers.rigor`` reads via
-``spec["runs"]`` — extracting that loader belongs with Batch 3.
+``investigation-rigor`` is intentionally NOT built here: it depends on the
+per-study run-merging loader (``study_spec.load_study_detail_spec`` merges
+runs.db + reconciles simulation_set), which ``viva_superpowers.rigor`` reads via
+``spec["runs"]``.
 
 Builders
 --------
@@ -26,6 +26,7 @@ from typing import Optional
 
 import yaml
 
+from vivarium_workbench.lib.path_safety import is_plain_name
 from vivarium_workbench.lib.workspace_paths import WorkspacePaths
 from vivarium_workbench.lib.investigation_members import investigation_member_slugs
 from vivarium_workbench.lib.study_spec import study_dir as _study_dir
@@ -160,6 +161,8 @@ def build_investigation_composite_doc(
     """
     if not investigation or not composite:
         raise InvViewError({"error": "investigation + composite required"}, 400)
+    if not is_plain_name(composite):
+        raise InvViewError({"error": "invalid composite: it must be a plain name, not a path"}, 400)
     study_dir = _study_dir(ws_root, investigation)
     composite_path = study_dir / "composites" / f"{composite}.yaml"
     if not composite_path.is_file():
@@ -194,6 +197,8 @@ def build_investigation_state_tree(
 
     if not investigation or not composite:
         raise InvViewError({"error": "investigation + composite required"}, 400)
+    if not is_plain_name(composite):
+        raise InvViewError({"error": "invalid composite: it must be a plain name, not a path"}, 400)
     composite_path = _study_dir(ws_root, investigation) / "composites" / f"{composite}.yaml"
     if not composite_path.is_file():
         raise InvViewError(
@@ -242,9 +247,9 @@ def build_investigation_hypotheses(ws_root: Path, name: str) -> dict:
     study_specs = []
     for s in investigation_member_slugs(inv_spec):
         slug: Optional[str] = s.get("name") if isinstance(s, dict) else s
-        if not slug:
+        if not is_plain_name(slug):  # malformed member: skip it (the resolver 400s on a non-plain name)
             continue
-        f = wp.studies / str(slug) / "study.yaml"
+        f = wp.study_dir(slug) / "study.yaml"
         if not f.is_file():
             continue
         try:

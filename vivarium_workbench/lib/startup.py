@@ -78,6 +78,9 @@ def serve_fastapi(workspace: Path, port: int, host: str = "127.0.0.1", base_path
     # opaquely — the server subprocess crashes on boot, or the Assurance
     # Audit/Build tabs render blank "unavailable" — with no hint the fix is a
     # dependency refresh. Best-effort: never blocks or raises.
+    # dep_doctor now includes the bigraph-loom bundle check, so a missing loom
+    # bundle surfaces here too (one source of truth for both `doctor` and the
+    # startup warnings).
     try:
         from vivarium_workbench.lib import dep_doctor
         for _w in dep_doctor.warn_lines():

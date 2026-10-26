@@ -7,12 +7,14 @@ Each builder is ws_root-parameterised and AI-free:
 Returns (response_dict, status_code). File side-effects only — no HTTP,
 no server imports, no git operations.
 
-The 6 lifecycle seams are moved here verbatim from server.py. The server
-keeps name-shims for backward compatibility with test imports.
+The 6 lifecycle seams are moved here verbatim from server.py. The tests and the
+FastAPI routes import these builders from here; ``server.py`` no longer has the
+seams.
 
-Note: ``_decide_proposed_input_for_test`` in server.py has a distinct
-positional signature ``(ws_root, inv, item_id, decision)``; its name-shim
-reconstructs a body dict and delegates here.
+Note: the legacy ``_decide_proposed_input_for_test`` seam had a distinct
+positional signature ``(ws_root, inv, item_id, decision)``; the builder here
+(``decide_proposed_input``) takes the standard ``(ws_root, body)`` and
+reconstructs those fields from the body.
 
 Batch 20 of the FastAPI strangler-fig migration (POST phase, Phase C).
 """
@@ -25,8 +27,8 @@ from typing import Any
 import yaml
 
 from vivarium_workbench.lib import investigation_status as _invstatus
-from vivarium_workbench.lib.path_safety import plain_name
 from vivarium_workbench.lib.study_spec import SLUG_RE as _SLUG_RE
+from vivarium_workbench.lib.workspace_paths import WorkspacePaths
 
 
 # ---------------------------------------------------------------------------
@@ -39,15 +41,16 @@ def _sync_parent_investigation(ws_root: Any, study_dir: Any) -> None:
     acceptance so the verdict on disk tracks the member study's new outcome.
 
     No-op when the study has no owning investigation, or when the installed
-    viva_superpowers predates ``sync_investigation``. Never raises — a record
-    error must not fail a successful sync.
+    viva_superpowers predates ``write_investigation_acceptance``. Never raises —
+    a record error must not fail a successful sync.
     """
     try:
-        from viva_superpowers import study_outcomes
+        from viva_superpowers import investigation_status
         from vivarium_workbench.lib.workspace_paths import WorkspacePaths
 
-        sync_investigation = getattr(study_outcomes, "sync_investigation", None)
-        if sync_investigation is None:
+        write_acceptance = getattr(
+            investigation_status, "write_investigation_acceptance", None)
+        if write_acceptance is None:
             return
         wp = WorkspacePaths.load(Path(ws_root))
         owner = wp.study_owner(Path(study_dir).name)
@@ -55,9 +58,10 @@ def _sync_parent_investigation(ws_root: Any, study_dir: Any) -> None:
             return
         inv_dir = wp.investigations / owner
         if (inv_dir / "investigation.yaml").is_file():
-            sync_investigation(inv_dir, Path(ws_root))
+            write_acceptance(inv_dir, Path(ws_root))
     except Exception as exc:  # never fail a successful run on a record error
-        print(f"[study_outcomes] sync_investigation failed: {exc}", file=sys.stderr)
+        print(f"[investigation_status] write_investigation_acceptance "
+              f"failed: {exc}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +157,100 @@ def decide_proposed_input(ws_root: Path, body: dict) -> "tuple[dict, int]":
     return {"ok": True, "item_id": item_id, **result}, 200
 
 
+def resolve_decision(ws_root: Path, body: dict) -> "tuple[dict, int]":
+    """POST /api/investigation-decision-resolve: resolve an open expert decision.
+
+    Moves ``executive.decisions_needed[index]`` into
+    ``executive.decisions_resolved`` in ``investigations/<inv>/investigation.yaml``,
+    recording the expert's resolution note. The resolved entry is a prose string
+    (matching the existing ``decisions_resolved`` shape): the decision question
+    followed by the expert's resolution.
+
+    Body: ``{investigation, index, resolution, question?}``. The optional
+    ``question`` is an optimistic-concurrency guard — when supplied it must still
+    match the entry at ``index`` (the list can shift under a concurrent resolve),
+    else 409 so the caller refreshes rather than resolving the wrong decision.
+
+    Persists with ruamel (round-trip), falling back to safe_dump.
+    Returns (response_dict, status_code).
+    """
+    inv = body.get("investigation") or ""
+    index = body.get("index")
+    resolution = (body.get("resolution") or "").strip()
+    expected_question = (body.get("question") or "").strip()
+
+    if not inv:
+        return {"error": "investigation name required"}, 400
+    if index is None:
+        return {"error": "index required"}, 400
+    try:
+        index = int(index)
+    except (TypeError, ValueError):
+        return {"error": "index must be an integer"}, 400
+    if not resolution:
+        return {"error": "resolution note required"}, 400
+
+    target = _invstatus.investigation_yaml_path(ws_root, inv)
+    if target is None:
+        return {"error": f"no investigation.yaml for {inv!r}"}, 404
+
+    result: dict = {}
+
+    def _mutate(spec: dict) -> "tuple[Any, tuple | None]":
+        ex = spec.get("executive")
+        if not isinstance(ex, dict):
+            return None, ("executive block missing", 404)
+        needed = ex.get("decisions_needed")
+        if not isinstance(needed, list):
+            return None, ("executive.decisions_needed missing", 404)
+        if index < 0 or index >= len(needed):
+            hi = len(needed) - 1
+            return None, (f"decision index {index} out of range (0..{hi})", 404)
+        entry = needed[index]
+        if isinstance(entry, dict):
+            question = str(entry.get("question") or "").strip()
+        elif isinstance(entry, str):
+            question = entry.strip()
+        else:
+            question = ""
+        # Optimistic-concurrency guard: the list may have shifted under a
+        # concurrent resolve, so if the caller told us which question it saw,
+        # confirm it still sits at `index` before mutating.
+        if expected_question and question and expected_question != question:
+            return None, ("decision at index changed; refresh and retry", 409)
+        resolved_entry = f"{question} — Resolved: {resolution}" if question else resolution
+        resolved = ex.get("decisions_resolved")
+        if not isinstance(resolved, list):
+            resolved = []
+            ex["decisions_resolved"] = resolved
+        resolved.append(resolved_entry)
+        needed.pop(index)
+        result["resolved"] = resolved_entry
+        result["remaining"] = len(needed)
+        return spec, None
+
+    try:
+        from ruamel.yaml import YAML as _RYAML
+
+        _ry = _RYAML()
+        _ry.preserve_quotes = True
+        _ry.width = 4096
+        spec = _ry.load(target.read_text(encoding="utf-8")) or {}
+        mutated, err = _mutate(spec)
+        if err is not None:
+            return {"error": err[0]}, err[1]
+        with target.open("w", encoding="utf-8") as _fh:
+            _ry.dump(mutated, _fh)
+    except ImportError:
+        spec = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+        mutated, err = _mutate(spec)
+        if err is not None:
+            return {"error": err[0]}, err[1]
+        target.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
+
+    return {"ok": True, "index": index, **result}, 200
+
+
 def study_seed_followup(ws_root: Path, body: dict) -> "tuple[dict, int]":
     """POST /api/study-seed-followup: seed a child study from a parent.
 
@@ -245,11 +343,12 @@ def study_rename(ws_root: Path, body: dict) -> "tuple[dict, int]":
         return {"error": "missing study or new_name"}, 400
     if not _SLUG_RE.match(new_name):
         return {"error": "new_name must be lowercase + dashes"}, 400
-    src = ws_root / "studies" / plain_name(name, "study name")
-    dst = ws_root / "studies" / new_name
+    wp = WorkspacePaths.load(ws_root)
+    src = wp.study_dir(name)
+    dst = src.parent / new_name
     if not src.is_dir():
         return {"error": "study not found"}, 404
-    if dst.exists():
+    if dst.exists() or wp.study_dir(new_name).is_dir():
         return {"error": f"study {new_name!r} already exists"}, 409
     src.rename(dst)
     sf = dst / "study.yaml"

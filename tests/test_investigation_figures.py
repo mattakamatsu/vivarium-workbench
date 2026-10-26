@@ -92,10 +92,12 @@ def test_investigation_zip_contents(tmp_path):
     assert blob
     names = set(zipfile.ZipFile(io.BytesIO(blob)).namelist())
     # Panels live under <study>/; the stitched composite figures are grouped under
-    # final/ (svg + png), matching the downloadable bundle layout.
+    # final/ (svg + png), matching the downloadable bundle layout; plus a navigable
+    # index.html gallery at the root.
     assert names == {
         "fig-07/panel-a.svg", "fig-99/only.svg",
         "final/figure_7.svg", "final/figure_7.png",
+        "index.html",
     }
 
 
@@ -138,7 +140,7 @@ def test_html_charts_ride_along_in_zip(tmp_path):
     blob = figs.build_figures_zip(_make_html_ws(tmp_path), "inv")
     assert blob
     names = set(zipfile.ZipFile(io.BytesIO(blob)).namelist())
-    assert names == {"html-01/mass.html", "html-01/flux.html"}
+    assert names == {"html-01/mass.html", "html-01/flux.html", "index.html"}
 
 
 def test_study_outputs_zip_includes_html_report(tmp_path):
@@ -170,6 +172,54 @@ def test_study_outputs_zip_includes_figures_too(tmp_path):
     assert {"figures/panel-a.svg", "figures/figure_7.svg"} <= names
 
 
+def test_outputs_include_committed_native_gallery_panel(tmp_path):
+    # The common case: a study declares visualizations[] as interactive
+    # Visualization CLASSES (address: local:<Class>) — NOT static image files the
+    # figure resolver can see — whose rendered panel is committed under viz/. The
+    # study's Visualizations tab clearly renders, so its outputs must be
+    # downloadable (previously reported "no downloadable outputs").
+    _write(tmp_path / "studies" / "cls-01" / "study.yaml", yaml.safe_dump({
+        "name": "cls-01", "title": "Class-viz study",
+        "visualizations": [{"name": "vent", "address": "local:VentReactorTimeseries"}],
+    }))
+    _write(tmp_path / "studies" / "cls-01" / "viz" / "vent.html", "<html>vent</html>")
+    assert figs.study_has_outputs(tmp_path, "cls-01") is True
+    names = {arc for _, arc in figs.study_output_files(tmp_path, "cls-01")}
+    assert "viz/vent.html" in names
+    blob = figs.build_study_outputs_zip(tmp_path, "cls-01")
+    assert blob is not None
+    assert "viz/vent.html" in set(zipfile.ZipFile(io.BytesIO(blob)).namelist())
+
+
+def test_outputs_include_rendered_run_viz_json_panels(tmp_path):
+    # A study with NO committed figures/viz on disk, but whose latest completed run
+    # rendered native-gallery panels into .pbg/runs/<id>/viz.json (what the
+    # Visualizations tab actually shows). Those panels must be downloadable too.
+    run_id = "pkg.mod.gen__123__abc"
+    _write(tmp_path / "studies" / "run-01" / "study.yaml", yaml.safe_dump({
+        "name": "run-01", "title": "Run-panel study",
+        "visualizations": [{"name": "decision", "address": "local:DecisionMap"}],
+        "runs": [{"name": run_id, "status": "completed", "canonical": True}],
+    }))
+    _write(tmp_path / ".pbg" / "runs" / run_id / "viz.json",
+           '{"decision-map": "<div>a real rendered plotly panel</div>"}')
+    panels = figs.study_output_html_panels(tmp_path, "run-01")
+    assert "decision-map" in panels
+    assert figs.study_has_outputs(tmp_path, "run-01") is True
+    blob = figs.build_study_outputs_zip(tmp_path, "run-01")
+    assert blob is not None
+    assert "visualizations/decision-map.html" in set(
+        zipfile.ZipFile(io.BytesIO(blob)).namelist())
+
+
+def test_study_truly_without_outputs_has_none(tmp_path):
+    # A study with no figures, no committed viz, and no rendered run → no download.
+    _write(tmp_path / "studies" / "bare-01" / "study.yaml",
+           yaml.safe_dump({"name": "bare-01", "title": "Bare"}))
+    assert figs.study_has_outputs(tmp_path, "bare-01") is False
+    assert figs.build_study_outputs_zip(tmp_path, "bare-01") is None
+
+
 def test_resolve_figure_file(tmp_path):
     ws = _make_ws(tmp_path)
     assert figs.resolve_figure_file(ws, "inv", 7, "svg").name == "figure_7.svg"
@@ -181,7 +231,8 @@ def test_resolve_figure_file(tmp_path):
 def test_missing_investigation_is_empty(tmp_path):
     _make_ws(tmp_path)
     assert figs.build_investigation_figures(tmp_path, "nope") == {
-        "composites": [], "files": [], "n_composites": 0, "stale": [], "n_stale": 0,
+        "composites": [], "files": [], "n_composites": 0, "n_output_studies": 0,
+        "stale": [], "n_stale": 0,
     }
 
 
@@ -245,4 +296,20 @@ def test_path_field_html_rides_along_in_zip(tmp_path):
     blob = figs.build_figures_zip(_make_path_field_ws(tmp_path), "inv")
     assert blob
     names = set(zipfile.ZipFile(io.BytesIO(blob)).namelist())
-    assert names == {"pf-01/pop.html", "pf-01/spatial.html"}
+    assert names == {"pf-01/pop.html", "pf-01/spatial.html", "index.html"}
+
+
+def test_figures_zip_index_is_navigable_gallery(tmp_path):
+    # The ↓ figures zip carries a navigable index.html: a sidebar entry per study
+    # and a card per figure that links to the in-zip file (iframe for HTML, download).
+    blob = figs.build_figures_zip(_make_html_ws(tmp_path), "inv")
+    zf = zipfile.ZipFile(io.BytesIO(blob))
+    idx = zf.read("index.html").decode()
+    names = set(zf.namelist())
+    assert "<title>inv — figure gallery</title>" in idx
+    # every src/download ref in the index resolves to a real zip member
+    import re
+    refs = set(re.findall(r'src="([^"#]+)"', idx)) | set(re.findall(r'href="([^"#]+)" download', idx))
+    local = {r for r in refs if not r.startswith("http")}
+    assert local and local <= names
+    assert 'href="html-01/mass.html" download' in idx  # per-figure download link

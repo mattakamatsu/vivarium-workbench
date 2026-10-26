@@ -9,9 +9,8 @@ merged spec — most importantly rigor (``viva_superpowers.rigor`` reads
 ``spec["runs"]`` for the replication + run-persistence dimensions), and
 ``GET /api/study/{slug}`` (Phase A, Batch 4).
 
-The legacy ``server.py`` helpers now delegate to these functions (thin shims
-passing the module-level ``WORKSPACE``), so the many existing call-sites keep
-working unchanged.
+The FastAPI seam (``api/app.py``) and the other ``lib`` modules call these
+functions directly; ``server.py`` no longer has them.
 
 Public functions
 ----------------
@@ -21,8 +20,8 @@ read_runs_db_for_study    ← server._read_runs_db_for_study
 discover_viz_html_files   ← server._discover_viz_html_files
 load_study_detail_spec    ← server._study_detail_spec  (the full run-merging mirror)
 
-``SLUG_RE`` — the compiled regex shared by server.py and api/app.py so neither
-imports the other.  Study/investigation names are generated with underscores
+``SLUG_RE`` — the compiled regex used by ``api/app.py`` (and this module) for
+slug validation.  Study/investigation names are generated with underscores
 (e.g. derived from composite names like ``monod_kinetics``), so the pattern
 allows ``_`` alongside ``-``, anchored to alphanumerics at both ends.
 """
@@ -31,6 +30,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json as _json
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -63,8 +63,7 @@ SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?$")
 def collect_study_observables(spec: dict) -> list[str]:
     """Return slash-joined observable store paths declared by the study spec.
 
-    Pure copy of ``server._collect_study_observables`` (server keeps its own
-    copy, used by many study-run handlers; dedup at the flip). Sweeps the spec
+    Pure copy of the former ``server._collect_study_observables``. Sweeps the spec
     for every observable-shaped path declaration so a run handler can wire
     ``inject_emitter_for_paths`` automatically.
 
@@ -216,6 +215,26 @@ def study_spec_path(ws_root: Path, name: str) -> Path:
 # Normalized interface (composite/config/inputs/outputs/emitter)
 # ---------------------------------------------------------------------------
 
+def baseline_head(baseline) -> dict:
+    """The representative (headline) baseline model dict.
+
+    ``conditions.baseline`` is normally a single mapping, but a **multi-arm
+    study** (several baseline arms, each a distinct composite) declares it as a
+    *list* of arm mappings. Callers that want the primary baseline model — for
+    the study shell's headline composite/config — use this to treat both shapes
+    uniformly: it returns the mapping as-is, the first arm mapping of a list, or
+    ``{}`` for anything else. Call sites that must cover *every* arm (composite
+    collection, catalog impact) iterate the list directly instead.
+    """
+    if isinstance(baseline, dict):
+        return baseline
+    if isinstance(baseline, list):
+        for arm in baseline:
+            if isinstance(arm, dict):
+                return arm
+    return {}
+
+
 def study_interface(spec: dict) -> dict:
     """Normalize a study spec's execution interface.
 
@@ -267,7 +286,7 @@ def study_interface(spec: dict) -> dict:
     # Fall back to conditions.baseline for composite and config if not defined
     # at the top level. This handles Phase 2 migration where models moved under
     # conditions.baseline.{composite, params}.
-    cond_baseline = ((spec.get("conditions") or {}).get("baseline")) or {}
+    cond_baseline = baseline_head((spec.get("conditions") or {}).get("baseline"))
     composite = spec.get("composite") or cond_baseline.get("composite")
     config = spec.get("config")
     if not config:
@@ -392,8 +411,12 @@ def _study_yaml_run_rows(ws_root: Path, name: str) -> list[dict]:
             "params":        {"seed": r.get("seed")} if r.get("seed") is not None else {},
             "n_steps":       r.get("n_steps"),
             "status":        r.get("status") or "completed",
-            "started_at":    r.get("started_at"),
-            "completed_at":  r.get("completed_at") or r.get("started_at"),
+            # Fall back to `timestamp` (the field bespoke canonical-run scripts
+            # record): without it a study.yaml run sorts as started_at=None, so a
+            # newer canonical run loses newest-first ordering and the native viz
+            # gallery / Results tab resolve a STALE older run.
+            "started_at":    r.get("started_at") or r.get("timestamp"),
+            "completed_at":  r.get("completed_at") or r.get("started_at") or r.get("timestamp"),
             "generation_id": r.get("generation_id"),
             "source":        "study.yaml",
         })
@@ -410,13 +433,16 @@ def read_runs_db_for_study(ws_root: Path, name: str) -> list[dict]:
 
     Mirrors ``server._read_runs_db_for_study`` parameterised on ``ws_root``.
     """
-    runs_db = WorkspacePaths.load(ws_root).studies / name / "runs.db"
+    runs_db = study_dir(ws_root, name) / "runs.db"
     # A runs.db is the canonical per-step source, but it's optional: emitter-less
     # workspaces record runs only in study.yaml (merged in below). So don't bail
     # when it's absent — fall through with an empty db result.
     conn = sqlite3.connect(str(runs_db)) if runs_db.is_file() else None
     if conn is not None:
         conn.row_factory = sqlite3.Row
+    # Every record read from this database is persisted in it, and says so: the rigor scorecard (viva_superpowers.rigor,
+    # run persistence) accepts a run only if its record carries an emitter or a run-db reference such as ``db_path``.
+    db_path = os.path.relpath(runs_db, ws_root).replace(os.sep, "/") if conn is not None else None
     try:
         # Discover available tables; both should exist for pbg_runner-wrapped
         # runs, but older backfilled DBs may only have runs_meta.
@@ -451,6 +477,7 @@ def read_runs_db_for_study(ws_root: Path, name: str) -> list[dict]:
                     "started_at":    r["started_at"],
                     "completed_at":  r["completed_at"],
                     "generation_id": r["generation_id"],
+                    "db_path":       db_path,
                     "source":        "runs_meta",
                 }
         if conn is not None and "simulations" in tables:
@@ -478,6 +505,7 @@ def read_runs_db_for_study(ws_root: Path, name: str) -> list[dict]:
                         "status":       "ran",
                         "started_at":   r["started_at"],
                         "completed_at": r["completed_at"],
+                        "db_path":      db_path,
                         "source":       "simulations",
                     }
     finally:
@@ -598,8 +626,9 @@ def discover_viz_html_files(ws_root: Path, name: str) -> list[dict]:
     out: list[dict] = []
 
     # Source 1: studies/<name>/viz/*.html (auto-rendered from runs.db).
-    viz_dir = wp.studies / name / "viz"
-    runs_db = wp.studies / name / "runs.db"
+    sdir = wp.study_dir(name)
+    viz_dir = sdir / "viz"
+    runs_db = sdir / "runs.db"
     if viz_dir.is_dir() and runs_db.is_file():
         # Freshness reference: the latest recorded run time (WAL-immune), not the
         # db file mtime. A small grace absorbs sub-second render/commit ordering.
@@ -838,10 +867,26 @@ def load_study_detail_spec(ws_root: Path, name: str) -> Optional[dict]:
                 (e or {}).get("url")
                 for e in (spec.get("embed_visualizations") or [])
             }
+            # The study-detail "native gallery" already renders the latest run's
+            # viz.json panels inline. An auto-discovered viz/<name>.html is the
+            # SAME declared visualization rendered post-run, so surfacing it as an
+            # embed too shows every figure twice. Skip an auto-embed whose viz name
+            # (the file stem) the native gallery already renders.
+            try:
+                from vivarium_workbench.lib.study_native_gallery import (
+                    build_study_native_gallery,
+                )
+                native_names = set(
+                    (build_study_native_gallery(ws_root, name) or {}).get("panels") or {})
+            except Exception:  # noqa: BLE001 — native gallery is best-effort here
+                native_names = set()
             merged_embeds = list(spec.get("embed_visualizations") or [])
             for e in auto_embeds:
-                if e.get("url") not in existing_urls:
-                    merged_embeds.append(e)
+                if e.get("url") in existing_urls:
+                    continue
+                if Path(str(e.get("url") or "")).stem in native_names:
+                    continue
+                merged_embeds.append(e)
             spec["embed_visualizations"] = merged_embeds
 
         # Param-enforcement gate (expert-feedback D.2): if the study declares

@@ -329,7 +329,7 @@ def _inline_plotly_src(html: str, plotly_js: "str | None") -> str:
     return _PLOTLY_SRC_LOADER_RE.sub(lambda _m: inline, html)
 
 
-def _inline_declared_iframe_figures(payload: dict, ws_root: Path) -> None:
+def _inline_declared_iframe_figures(payload: dict, ws_root: Path) -> "list[str]":
     """Make a study-charts payload's declared interactive figures self-contained
     for the static snapshot.
 
@@ -347,16 +347,21 @@ def _inline_declared_iframe_figures(payload: dict, ws_root: Path) -> None:
     relative/root-absolute URL, so it renders correctly under ANY hosting base
     path — the reason this is preferred over copying the file into the bundle.
 
-    Mutates ``payload`` in place. Best-effort per chart: an unreadable, missing,
-    or oversized file leaves that record's ``iframe_url`` untouched rather than
-    aborting the publish. Plotly source is read at most once per payload."""
+    Mutates ``payload`` in place and returns the list of figure keys that could
+    NOT be materialized. Best-effort per chart: when the referenced HTML is
+    unreadable, missing, or oversized we do NOT leave the dead root-absolute
+    ``iframe_url`` (it would 404 under the hosting base path — the Visualizations
+    tab's blank-404 bug). Instead we drop it and flag ``snapshot_unavailable`` so
+    the frontend shows an "available in the live workbench" placeholder rather
+    than a broken iframe. Plotly source is read at most once per payload."""
     charts = payload.get("charts")
     if not isinstance(charts, list):
-        return
+        return []
     from vivarium_workbench.lib.investigation_report import _find_plotly_js
 
     plotly_js = None
     plotly_loaded = False
+    unresolved: "list[str]" = []
     for c in charts:
         if not isinstance(c, dict):
             continue
@@ -364,20 +369,28 @@ def _inline_declared_iframe_figures(payload: dict, ws_root: Path) -> None:
         if not url or c.get("srcdoc") or c.get("media") not in _IFRAME_MEDIA:
             continue
         rel = str(url).lstrip("/")
-        if not rel or ".." in rel.split("/"):
-            continue  # never resolve a traversal outside the workspace
-        src = ws_root / rel
-        try:
-            if not src.is_file() or src.stat().st_size > _IFRAME_HTML_MAX:
-                continue
-            html = src.read_text(encoding="utf-8")
-        except Exception:
-            continue
-        if not plotly_loaded:
-            plotly_js = _find_plotly_js(ws_root)
-            plotly_loaded = True
-        c["srcdoc"] = _inline_plotly_src(html, plotly_js)
-        c.pop("iframe_url", None)
+        html = None
+        if rel and ".." not in rel.split("/"):   # never resolve a traversal out
+            src = ws_root / rel
+            try:
+                if src.is_file() and src.stat().st_size <= _IFRAME_HTML_MAX:
+                    html = src.read_text(encoding="utf-8")
+            except Exception:
+                html = None
+        if html is not None:
+            if not plotly_loaded:
+                plotly_js = _find_plotly_js(ws_root)
+                plotly_loaded = True
+            c["srcdoc"] = _inline_plotly_src(html, plotly_js)
+            c.pop("iframe_url", None)
+        else:
+            # Not materializable in the static snapshot: drop the dead
+            # root-absolute iframe_url and flag it so the frontend degrades
+            # gracefully instead of 404-ing on a missing file.
+            c.pop("iframe_url", None)
+            c["snapshot_unavailable"] = True
+            unresolved.append(str(c.get("key") or c.get("title") or "figure"))
+    return unresolved
 
 
 def _rewrite_pack_mesh_urls(obj, pack_dir_rel: str, base_no_slash: str) -> None:
@@ -693,11 +706,26 @@ def _render_home_html(ws_root: Path) -> str:
     except Exception:
         _branch = ""
 
+    # Per-workspace rail identity (same as the live server): an optional avatar
+    # (workspace.yaml `avatar:`/`icon:`; a workspace-relative path is inlined as a
+    # data URI so it survives in the static bundle) and the home the name links to.
+    _ws_avatar = str(ws.get("avatar") or ws.get("icon") or "").strip()
+    if _ws_avatar and not _ws_avatar.lower().startswith(("http://", "https://", "data:")):
+        try:
+            from vivarium_workbench.lib.report import _inline_avatar_data_uri
+            _ws_avatar = _inline_avatar_data_uri(ws_root, _ws_avatar)
+        except Exception:
+            _ws_avatar = ""
+    _ws_home = str(ws.get("homepage") or "").strip() or (
+        f"https://github.com/{_repo_slug}" if _repo_slug else "")
+
     tpl = env.get_template("index.html.j2")
     return tpl.render(
         workspace_name=ws.get("name", ws_root.name),
         workspace_branch=_branch,
         repo_url=(f"https://github.com/{_repo_slug}" if _repo_slug else ""),
+        workspace_avatar=_ws_avatar,
+        workspace_home=_ws_home,
         dashboard_name=dash_cfg.get("name", ""),
         dashboard_logo="assets/vivarium-logo.png",
         active_investigation_name="",
@@ -788,6 +816,7 @@ def _do_build(
     )
     from vivarium_workbench.lib.report_views import build_inputs, build_iset_detail
     from vivarium_workbench.lib.catalog import build_catalog
+    from vivarium_workbench.lib.structured_resources import load_structured_resources
     from vivarium_workbench.lib.audit_views import build_audit as _build_audit
     from vivarium_workbench.lib.composite_lookup import composites_data
     from vivarium_workbench.lib.composite_resolve import resolve_composite
@@ -851,6 +880,22 @@ def _do_build(
             payload = {}
         _write_json(api_dir / "inputs" / f"{inv_name}.json", payload)
 
+    # api/argument-overlay/<inv>.json — the RFC-0005 argument/narrative projection
+    # (claims, edges, narrative, gaps, gates, decisions) so the published read-only
+    # bundle's Narrative / Claims / Plan / Decisions tabs match the live app.
+    # data-source.loadArgumentOverlay already resolves /api/argument-overlay/<slug>.json
+    # in snapshot mode; a graceful empty payload when the derivation layer is absent.
+    (api_dir / "argument-overlay").mkdir(parents=True, exist_ok=True)
+    from vivarium_workbench.lib.investigation_graph_views import build_argument_overlay
+    for inv_name in investigations:
+        try:
+            body, _ = build_argument_overlay(ws_root, inv_name)
+        except Exception:  # noqa: BLE001 — never fail the publish on one investigation
+            body = {"investigation": inv_name, "claims": {}, "edges": [],
+                    "narrative": {"units": [], "limitations": [], "open_questions": []},
+                    "gaps": [], "gates": [], "decisions": [], "available": False}
+        _write_json(api_dir / "argument-overlay" / f"{inv_name}.json", body)
+
     # reports/investigation-<slug>.html — pre-rendered investigation reports. In
     # the live app these come from GET /api/investigation-report/<slug>; in the
     # static bundle (no server) the ↓ report button opens these files. Figures +
@@ -865,10 +910,22 @@ def _do_build(
     _loom_embed = {"loom": "../bigraph-loom/index.html", "state": "../api/composite-state/"}
     for inv_name in investigations:
         try:
-            render_investigation_report(ws_root, inv_name, out_dir=reports_dir,
-                                        loom_embed=_loom_embed)
+            _rp = render_investigation_report(ws_root, inv_name, out_dir=reports_dir,
+                                              loom_embed=_loom_embed)
         except Exception:
-            pass
+            continue
+        # Also pre-bake the report PDF (headless Chromium) so the snapshot's
+        # "PDF report" button downloads a REAL pdf — in a static bundle there's no
+        # server to render it on demand, so without this the frontend silently
+        # downgraded to the HTML (the "export → pdf gives an html" bug). Guarded:
+        # if Playwright/Chromium isn't available at publish time we just skip the
+        # pdf (the snapshot then falls back to the HTML), never aborting a publish.
+        try:
+            from vivarium_workbench.lib.investigation_report import render_report_pdf
+            _pdf = render_report_pdf(_rp.read_text(encoding="utf-8"))
+            (reports_dir / f"investigation-{inv_name}.pdf").write_bytes(_pdf)
+        except Exception as _pe:  # noqa: BLE001 — pdf bake is best-effort
+            print(f"  warn: report PDF bake skipped for {inv_name!r}: {_pe}")
 
     # api/catalog.json — curated module catalog (GET /api/catalog)
     try:
@@ -883,6 +940,20 @@ def _do_build(
             _m.pop("out_of_sync", None)
             _m.pop("out_of_sync_reason", None)
     _write_json(api_dir / "catalog.json", catalog)
+
+    # api/structured-resources.json — curated structured resources, if this
+    # workspace ships a structured_resources vg_data manifest (GET
+    # /api/structured-resources). Best-effort: a workspace with no manifest
+    # publishes {"available": false}, so the read-only Resources tab stays
+    # hidden in the bundle exactly as it does live.
+    try:
+        _sr = load_structured_resources(ws_root)
+    except Exception:
+        _sr = None
+    if _sr:
+        _write_json(api_dir / "structured-resources.json", {**_sr, "available": True})
+    else:
+        _write_json(api_dir / "structured-resources.json", {"available": False})
 
     # api/marketplace.json — the FULL viva ecosystem (GET /api/marketplace,
     # build_catalog(full=True)): every module including the ones NOT installed
@@ -1130,6 +1201,40 @@ def _do_build(
         pass
     _write_json(api_dir / "simulations.json", sims)
 
+    # api/composite-run/<run_id>/artifact/viz.html — per-run figures for the
+    # Runs-tab "📊 Viz" action on the read-only site. Live, the button links to
+    # GET /api/composite-run/<run_id>/artifact/viz (composite_run_views.
+    # build_run_artifact, reading .pbg/runs/<run_id>/viz.json). A static host
+    # has no such route, so bake each completed run's rendered viz page to the
+    # `.html` path the snapshot SPA requests (static hosts serve .html as HTML;
+    # an extensionless file would download instead of opening). Byte-parity with
+    # the live route — same build_run_artifact. One run's failure never aborts
+    # the publish.
+    try:
+        from vivarium_workbench.lib.composite_run_views import build_run_artifact
+        run_viz_root = api_dir / "composite-run"
+        for row in (sims.get("simulations") or []):
+            run_id = row.get("run_id")
+            if not run_id or str(row.get("status") or "").lower() != "completed":
+                continue
+            try:
+                content, media_type, _download, code = build_run_artifact(
+                    ws_root, run_id, "viz")
+            except Exception:  # noqa: BLE001 — one run never aborts the publish
+                continue
+            if code != 200 or not content:
+                continue
+            # Only the inline HTML viewer page (the simulation case) maps to a
+            # static .html; image-only paper figures (svg/png/zip downloads)
+            # surface via the Visualizations-tab native gallery instead.
+            if "html" not in (media_type or ""):
+                continue
+            out_file = run_viz_root / str(run_id) / "artifact" / "viz.html"
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_bytes(content)
+    except Exception as exc:  # noqa: BLE001 — never abort a publish on run viz
+        print(f"  warn: per-run viz export failed: {exc}")
+
     # api/visualization-classes.json — registered viz/analysis classes
     try:
         viz_classes = list_visualization_classes(ws_root)
@@ -1301,7 +1406,11 @@ def _do_build(
         # Declared html:/threejs: figures point at an `iframe_url` the static
         # bundle never serves. Inline each as a self-contained `srcdoc` so the
         # interactive panels render on the read-only snapshot under any base path.
-        _inline_declared_iframe_figures(payload, ws_root)
+        _missing_viz = _inline_declared_iframe_figures(payload, ws_root)
+        if _missing_viz:
+            print(f"  warn: study {slug!r}: {len(_missing_viz)} interactive figure(s) "
+                  f"not materializable in the snapshot, shown as unavailable: "
+                  f"{', '.join(_missing_viz)}")
         _write_json(charts_api_dir / f"{slug}.json", payload)
 
     # api/study-results/<slug>.json — the Results tab's per-store PREVIEW of the
@@ -1463,11 +1572,18 @@ def _do_build(
     # ------------------------------------------------------------------
     # 5. Render per-study shells → bundle/studies/<slug>/index.html
     # ------------------------------------------------------------------
+    # Studies whose shell could not be rendered. We still render every other
+    # study (one bad study must not abort the batch), but a MISSING shell means
+    # the snapshot 404s when the SPA opens that study (_studyHref →
+    # studies/<slug>/index.html), so we fail the whole publish at the end rather
+    # than silently ship a broken bundle to the read-only dashboard.
+    _shell_failures: list[tuple[str, str]] = []
     for slug in studies:
         try:
             spec = _study_detail_spec(ws_root, slug)
         except Exception as exc:  # noqa: BLE001 — one bad study must not abort
             print(f"  warn: study-shell export failed for {slug!r}: {exc}")
+            _shell_failures.append((slug, f"spec load: {exc}"))
             continue
         if spec is None:
             continue
@@ -1489,10 +1605,19 @@ def _do_build(
             )
         except Exception as exc:  # noqa: BLE001 — one bad study must not abort the whole publish
             print(f"  warn: study-shell render failed for {slug!r}: {exc}")
+            _shell_failures.append((slug, str(exc)))
             continue
         shell_dir = out_dir / "studies" / slug
         shell_dir.mkdir(parents=True, exist_ok=True)
         (shell_dir / "index.html").write_text(study_html, encoding="utf-8")
+
+    # Fail loudly: a study without its shell would 404 in the live snapshot. We
+    # render all studies first (above) so the error lists every failure at once.
+    if _shell_failures:
+        _detail = "; ".join(f"{slug} ({err})" for slug, err in _shell_failures)
+        raise RuntimeError(
+            f"study-shell render failed for {len(_shell_failures)} "
+            f"study/studies — the snapshot would 404 on opening them: {_detail}")
 
     # ------------------------------------------------------------------
     # 6. Write config.json

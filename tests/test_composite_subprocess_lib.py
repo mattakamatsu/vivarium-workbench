@@ -349,6 +349,116 @@ def test_run_child_error_block_returns_502(tmp_path, monkeypatch):
     assert "boom" in resp["traceback"]
 
 
+def _ok_stdout_steps(steps_run, results=None):
+    """A success stdout whose payload also carries ``steps_run`` (the ticks the
+    child's run loop actually drove)."""
+    payload = {"results": results or {"foo.bar": [1]}, "viz_html": {},
+               "steps_run": steps_run}
+    return "@@@RESULTS@@@\n" + json.dumps(payload) + "\n"
+
+
+def _seed_history(db_file, run_id, n_rows, *, start_step=0):
+    """Pre-create the SQLiteEmitter ``history`` table and insert ``n_rows`` rows
+    for ``run_id`` — stands in for what the (mocked-away) child subprocess would
+    have emitted to the run's sqlite store."""
+    import sqlite3
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS history "
+            "(simulation_id TEXT, step INTEGER, global_time REAL, state TEXT)")
+        conn.executemany(
+            "INSERT INTO history (simulation_id, step, global_time, state) "
+            "VALUES (?,?,?,?)",
+            [(run_id, start_step + i, float(start_step + i), "{}")
+             for i in range(n_rows)])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _status_of(db_file, run_id):
+    conn = cr.connect(str(db_file))
+    try:
+        meta = cr.query_run_meta(conn, run_id=run_id)
+    finally:
+        conn.close()
+    return (meta or {}).get("status")
+
+
+def test_child_raise_records_failed_status_via_error_path(tmp_path, monkeypatch):
+    """#1275 requirement 1: a child composite that RAISES (here a t=0 TypeError
+    inside the emitter) surfaces through the existing ``@@@ERROR@@@`` path and
+    the run is recorded as ``failed`` with the traceback — never ``completed``."""
+    ws = _make_ws(tmp_path)
+    db = tmp_path / "runs.db"
+    spec = _gen_spec(monkeypatch)
+    tb = ("Traceback (most recent call last):\n  ...\n"
+          "TypeError: Object of type ndarray is not JSON serializable\n")
+    fake = FakeRun(stdout="@@@ERROR@@@\n" + tb)
+    monkeypatch.setattr(cs.subprocess, "run", fake)
+
+    resp, code = cs.run_composite_subprocess(
+        ws, **_run_kwargs(ws, db, spec_id=spec, run_id="raise0"))
+    assert code == 502
+    assert resp["error"] == "run failed"
+    assert "ndarray is not JSON serializable" in resp["traceback"]
+    assert _status_of(db, "raise0") == "failed"
+
+
+def test_truncated_history_completed_run_is_flagged_failed(tmp_path, monkeypatch):
+    """#1275 requirement 2: the child reported success and claims 100 ticks, but
+    only 1 history row landed (the emitter raised at t=0 and process-bigraph
+    swallowed it). The run must be recorded ``failed``, not ``completed``."""
+    ws = _make_ws(tmp_path, runtime={"default_emitter": "sqlite"})
+    db = tmp_path / "runs.db"
+    spec = _gen_spec(monkeypatch)
+    _seed_history(db, "trunc1", 1)
+    fake = FakeRun(stdout=_ok_stdout_steps(100))
+    monkeypatch.setattr(cs.subprocess, "run", fake)
+
+    resp, code = cs.run_composite_subprocess(
+        ws, **_run_kwargs(ws, db, spec_id=spec, run_id="trunc1", steps=100))
+    assert code == 502, resp
+    assert resp["error"] == "run truncated"
+    assert resp["recorded_steps"] == 1
+    assert resp["expected_steps"] == 100
+    assert _status_of(db, "trunc1") == "failed"
+
+
+def test_full_history_run_stays_completed(tmp_path, monkeypatch):
+    """The truncation guard never trips a legitimate completion: a run whose
+    recorded history is at least as long as the ticks it ran stays ``completed``
+    (a healthy run emits ~one history row per tick)."""
+    ws = _make_ws(tmp_path, runtime={"default_emitter": "sqlite"})
+    db = tmp_path / "runs.db"
+    spec = _gen_spec(monkeypatch)
+    _seed_history(db, "okfull", 5)   # 5 rows >= 4 ticks run
+    fake = FakeRun(stdout=_ok_stdout_steps(4))
+    monkeypatch.setattr(cs.subprocess, "run", fake)
+
+    resp, code = cs.run_composite_subprocess(
+        ws, **_run_kwargs(ws, db, spec_id=spec, run_id="okfull", steps=4))
+    assert code == 200, resp
+    assert _status_of(db, "okfull") == "completed"
+
+
+def test_no_sqlite_history_run_stays_completed(tmp_path, monkeypatch):
+    """A run that leaves no sqlite ``history`` table (e.g. a zarr/parquet run)
+    is NOT flagged — the guard can't distinguish "no sqlite history" from "died
+    before the first emit", so it skips rather than false-positive."""
+    ws = _make_ws(tmp_path, runtime={"default_emitter": "sqlite"})
+    db = tmp_path / "runs.db"
+    spec = _gen_spec(monkeypatch)
+    fake = FakeRun(stdout=_ok_stdout_steps(100))   # no history table seeded
+    monkeypatch.setattr(cs.subprocess, "run", fake)
+
+    resp, code = cs.run_composite_subprocess(
+        ws, **_run_kwargs(ws, db, spec_id=spec, run_id="nohist", steps=100))
+    assert code == 200, resp
+    assert _status_of(db, "nohist") == "completed"
+
+
 def test_run_unparseable_output_returns_502(tmp_path, monkeypatch):
     ws = _make_ws(tmp_path)
     db = tmp_path / "runs.db"
@@ -495,6 +605,40 @@ def test_xarray_default_child_script_gates_on_v2ecoli(tmp_path, monkeypatch):
     assert "from v2ecoli.library.xarray_run import" in script
     # The multigen-sqlite branch (also v2ecoli-only) is gated too.
     assert "_mg > 1 and _v2ecoli_available" in script
+
+
+def test_multigen_xarray_branches_record_actual_steps_run(tmp_path, monkeypatch):
+    """Issue #1304: ``n_steps`` must reflect the ACTUAL steps executed, not the
+    requested count, for the multigen/xarray paths. The legacy path records the
+    truth because it assigns ``_steps_run`` from ``cr.run_with_division``'s
+    return. The multigen/xarray branches each carry an actual step count in
+    their ``results['steps']`` (``_xarr['steps']`` / ``_sq['steps']`` /
+    ``_prov.get('steps')``), and the generated child script must thread that
+    into ``_steps_run`` so the parent's
+    ``n_steps = steps_run if isinstance(steps_run, int) else steps`` records the
+    real number — matching the legacy path's semantics."""
+    ws = _make_genpkg_ws(tmp_path, default_emitter="xarray")
+    db = ws / "runs.db"
+    spec_id, _cleanup = _register_genpkg(ws)
+    fake = FakeRun(stdout=_ok_stdout())
+    monkeypatch.setattr(cs.subprocess, "run", fake)
+    try:
+        cs.run_composite_subprocess(
+            ws, pkg="genpkg", state={}, steps=4, db_file=str(db),
+            run_id="g-steps", spec_id=spec_id, label="g")
+    finally:
+        _cleanup()
+
+    script = fake.script
+    # v2ecoli multi-gen xarray branch
+    assert "_steps_run = _xarr['steps']" in script, \
+        "multigen xarray branch does not record actual steps run"
+    # v2ecoli multi-gen sqlite branch
+    assert "_steps_run = _sq['steps']" in script, \
+        "multigen sqlite branch does not record actual steps run"
+    # generic single-gen flat-Step xarray branch
+    assert "_steps_run = _prov.get('steps')" in script, \
+        "generic xarray branch does not record actual steps run"
 
 
 def test_xarray_default_nonv2ecoli_multigen_falls_back_to_sqlite(tmp_path, monkeypatch):
@@ -685,3 +829,51 @@ def test_strip_process_instances():
     assert out["leaf"] == 42
     # Original not mutated.
     assert "instance" in state["proc"]
+
+
+# ---------------------------------------------------------------------------
+# Native libraries writing to stdout after the results block
+# ---------------------------------------------------------------------------
+
+# Verbatim libroadrunner (CVODE) warnings, observed after @@@RESULTS@@@ on a
+# completed viva-tellurium run: C stdio flushes its buffer at process exit.
+_CVODE_TAIL = (
+    "[WARNING][rank 0][.../sundials/src/cvodes/cvodes.c:3528][CVode] Internal t = 30 "
+    "and h = 3.34948822688634e-18 are such that t + h = t on the next step. The solver "
+    "will continue anyway.\n"
+    "[WARNING][rank 0][.../sundials/src/cvodes/cvodes.c:3533][CVode] The above warning "
+    "has been issued mxhnil times and will not be issued again for this problem.\n"
+)
+
+
+def test_trailing_native_stdout_after_results_still_parses(tmp_path, monkeypatch):
+    ws = _make_ws(tmp_path, runtime={"default_emitter": "sqlite"})
+    db = tmp_path / "runs.db"
+    spec = _gen_spec(monkeypatch)
+    monkeypatch.setattr(cs.subprocess, "run", FakeRun(stdout=_ok_stdout() + _CVODE_TAIL))
+    resp, code = cs.run_composite_subprocess(
+        ws, **_run_kwargs(ws, db, spec_id=spec, run_id="rN"))
+    assert code == 200, resp
+    assert resp["results"] == {"foo.bar": [1, 2, 3]}
+
+
+def test_parse_results_block_with_a_real_child_writing_at_exit():
+    """A real child prints the results, then writes to fd 1 at exit, as C stdio
+    does, so the trailing text comes after the JSON."""
+    child = (
+        "import atexit, json, os\n"
+        f"atexit.register(os.write, 1, {_CVODE_TAIL.encode()!r})\n"
+        "print('@@@RESULTS@@@')\n"
+        "print(json.dumps({'results': {'x': [1.0, 2.0]}, 'viz_html': {}}), flush=True)\n"
+    )
+    out = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True,
+                         check=True).stdout
+    assert out.rstrip().endswith("this problem.")
+    assert cs.parse_results_block(out) == {"results": {"x": [1.0, 2.0]}, "viz_html": {}}
+
+
+def test_parse_results_block_without_a_value_still_fails():
+    with pytest.raises(json.JSONDecodeError):
+        cs.parse_results_block("@@@RESULTS@@@\n" + _CVODE_TAIL)
+    with pytest.raises(IndexError):
+        cs.parse_results_block("no marker here")

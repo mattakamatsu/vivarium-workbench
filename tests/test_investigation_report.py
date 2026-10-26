@@ -133,7 +133,17 @@ def test_sourcing_data_shape_and_provenance(tmp_path):
     # only known top-level keys — nothing invented
     assert set(d) <= {"slug", "title", "status", "question", "hypothesis", "lead",
                       "executive", "at_a_glance", "acceptance_criteria", "spine",
-                      "catalog", "workspace", "provenance", "studies"}
+                      "catalog", "workspace", "provenance", "studies",
+                      # provenance surfacing: cited top-level argument + resolved bib
+                      "scientific_argument", "key_claims", "competing_frameworks",
+                      "references", "inv_references",
+                      # narrative front-matter (published-report aesthetic): the
+                      # Background / "simulated world" prose, glossary, guidelines,
+                      # how-to-read, and the creation date for the masthead.
+                      "biological_story", "glossary", "guidelines", "how_to_read",
+                      "created",
+                      # deterministic cross-study synthesis (finding-first report)
+                      "synthesis"}
 
 
 def test_agentic_trajectory_attached(tmp_path):
@@ -187,6 +197,26 @@ def test_spatioflux_style_fields_and_inlined_figure(tmp_path):
     assert "Sf Scn" in html and "data:image/svg+xml;base64," in html
     # still self-contained even with an embedded image
     assert "fetch(" not in html and "/api/" not in html
+
+
+def test_nested_viz_html_figures_are_embedded(tmp_path):
+    """Consolidated studies keep each absorbed sub-study's rendered viz under
+    viz/<sub-study>/*.html; _embed_html_figures must recurse to find them — a flat
+    viz/*.html glob dropped every nested figure (e.g. the fatty-acid-vesicle MD
+    figures on og-self-compartmentation)."""
+    import vivarium_workbench.lib.investigation_report as mod
+    sd = tmp_path / "studies" / "consolidated"
+    nested = sd / "viz" / "og-32b-fatty-acid-vesicle"
+    nested.mkdir(parents=True)
+    (nested / "fatty-acid-vesicle-stability.html").write_text("<div>vesicle-fig</div>")
+    (nested / "model-loom.html").write_text("<div>loom-reserved</div>")  # reserved → skipped
+    (sd / "viz" / "flat.html").write_text("<div>flat-fig</div>")
+
+    figs = mod._embed_html_figures(sd, [0], set())
+    htmls = [f.get("html", "") for f in figs]
+    assert any("vesicle-fig" in h for h in htmls), "nested viz figure was not embedded"
+    assert any("flat-fig" in h for h in htmls), "flat viz figure was not embedded"
+    assert not any("loom-reserved" in h for h in htmls), "model-loom.html must be skipped"
 
 
 def test_oversized_figure_is_skipped_not_read(tmp_path):
@@ -273,7 +303,7 @@ def test_compact_bigraph_extracts_processes_and_nested_stores():
     assert any(c["name"] == "biomass" and c["type"] == "mass" for c in cell["children"])
     sub = next(c for c in cell["children"] if c["name"] == "sub")
     assert any(gc["name"] == "x" and gc["type"] == "concentration" for gc in sub["children"])
-    # process↔compartment wiring edges are emitted for the interactive loom
+    # process↔compartment wiring edges are emitted for the static bigraph loom
     assert {(e["p"], e["c"]) for e in topo["edges"]} == {
         ("metabolism", "env"), ("metabolism", "physiology")}
 
@@ -336,24 +366,6 @@ def test_template_wires_real_loom_embed():
     assert "/api/" not in tpl
 
 
-def test_template_wires_interactive_loom():
-    """The Model section prefers the lightweight interactive loom when the
-    resolved topology carries wiring edges, and the interaction helpers are
-    present so the embedded SVG pans/zooms/highlights without a server."""
-    from pathlib import Path
-    import vivarium_workbench
-    tpl = (Path(vivarium_workbench.__file__).parent
-           / "templates" / "investigation-report.html").read_text(encoding="utf-8")
-    assert "function loomInteractive(" in tpl
-    # the interactive view is chosen first, falling back to the static renders
-    assert "loomInteractive(s.model_topology)" in tpl
-    # interaction handlers wired into the embedded SVG
-    for fn in ("_iloomHi", "_iloomClear", "_iloomTip", "_iloomExpand",
-               "setupInteractiveLooms"):
-        assert f"function {fn}(" in tpl, fn
-    assert "setupInteractiveLooms();" in tpl
-
-
 def test_model_loom_png_embedded_in_report(tmp_path):
     """A study that saved viz/model-loom.png gets a self-contained data-URI
     Model view (`model_loom`), preferred over the live loom iframe."""
@@ -403,3 +415,195 @@ def test_report_renders_studies_from_members_only_investigation(tmp_path):
     data = build_report_data(tmp_path, "inv")
     slugs = [s.get("slug") for s in data.get("studies", [])]
     assert slugs == ["only-study"], f"members-only investigation rendered {slugs!r}, expected the member"
+
+
+def test_bib_label_and_reference_parsing(tmp_path):
+    """The provenance feature resolves papers.bib bibkeys → short 'Author Year'
+    labels so citation chips read meaningfully and link to the References list."""
+    from vivarium_workbench.lib.investigation_report import _bib_label, _load_references
+    from vivarium_workbench.lib.workspace_paths import WorkspacePaths
+    # _bib_label: first-author surname + year, from a BibTeX author field
+    assert _bib_label("kelley2001offaxis",
+                      {"author": "Kelley, Deborah S. and others", "year": "2001"}) == "Kelley 2001"
+    assert _bib_label("x", {"author": "Russell, Michael J.", "year": "1997"}) == "Russell 1997"
+    assert _bib_label("bare2020", {}) == "bare2020"  # no fields → fall back to key
+    # _load_references: parse a minimal bib under <ws>/references/papers.bib
+    inv_dir = tmp_path / "investigations"
+    inv_dir.mkdir(parents=True)
+    refs_dir = tmp_path / "references"
+    refs_dir.mkdir()
+    (refs_dir / "papers.bib").write_text(
+        "@article{preiner2020hydrogen,\n  author = {Preiner, Martina},\n"
+        "  year = {2020},\n  title = {A hydrogen-dependent geochemistry},\n}\n",
+        encoding="utf-8")
+    # A BibTeX/LaTeX accent escape must decode to Unicode in the chip label,
+    # author and title — not leak the raw escape (e.g. Segr{\`e} -> Segrè).
+    (refs_dir / "papers.bib").write_text(
+        "@article{preiner2020hydrogen,\n  author = {Preiner, Martina},\n"
+        "  year = {2020},\n  title = {A hydrogen-dependent geochemistry},\n}\n"
+        "@article{segre2000compositional,\n"
+        "  author = {Segr{\\`e}, Daniel and Ben-Eli, Dafna and Lancet, Doron},\n"
+        "  year = {2000},\n  title = {Compositional genomes},\n}\n",
+        encoding="utf-8")
+    wp = WorkspacePaths.load(tmp_path)
+    refs = _load_references(tmp_path, wp)
+    assert "preiner2020hydrogen" in refs
+    assert refs["preiner2020hydrogen"]["label"] == "Preiner 2020"
+    assert "hydrogen-dependent" in refs["preiner2020hydrogen"]["title"]
+    seg = refs["segre2000compositional"]
+    assert seg["label"] == "Segrè 2000", seg["label"]
+    assert seg["author"].startswith("Segrè, Daniel")
+    assert "{" not in seg["author"] and "\\" not in seg["author"]
+
+
+def test_build_report_data_surfaces_plan_board(tmp_path):
+    """The honest A→E gate ladder (plan_board) is surfaced through the report
+    spine so the report can lead the findings with where the campaign stands."""
+    _write(tmp_path / "workspace.yaml", {"schema_version": 2, "name": "tw", "package_path": "pkg"})
+    _write(tmp_path / "investigations" / "camp" / "investigation.yaml", {
+        "name": "camp", "title": "Campaign", "status": "in_progress", "question": "Q?",
+        "studies": ["s1"],
+        "plan_gates": [{"id": "A", "name": "Gate A", "member_studies": ["s1"],
+                        "criterion": "s1 passes", "criterion_findings": []}],
+    })
+    _write(tmp_path / "studies" / "s1" / "study.yaml", {
+        "name": "s1", "title": "S1", "gate_status": "passed",
+        "baseline": [{"name": "b", "composite": "pkg.composites.c"}],
+        "findings": [{"id": "f1", "status": "passed", "statement": "ok"}],
+    })
+    data = build_report_data(tmp_path, "camp")
+    pb = (data.get("spine") or {}).get("plan_board")
+    assert isinstance(pb, list) and pb, "plan_board should be surfaced in the report spine"
+    assert pb[0]["id"] == "A"
+
+
+def test_render_report_pdf_missing_playwright_raises_guidance(monkeypatch):
+    """PDF export degrades cleanly: with Playwright unavailable, render_report_pdf
+    raises ReportPdfError carrying install guidance (so the route returns a 503
+    message, not a 500) — deterministic regardless of whether Playwright is
+    installed in the test environment."""
+    import builtins
+    from vivarium_workbench.lib import investigation_report as ir
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *a, **k):
+        if name.split(".")[0] == "playwright":
+            raise ImportError("playwright not installed")
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    try:
+        ir.render_report_pdf("<!doctype html><html><body>x</body></html>")
+    except ir.ReportPdfError as e:
+        assert "playwright" in str(e).lower()
+    else:
+        raise AssertionError("expected ReportPdfError when Playwright is missing")
+
+
+def test_synthesis_separates_status_and_classifies_evidence(tmp_path):
+    """The deterministic synthesis separates run status from evidence grade, and a
+    computational pass/refute never silently becomes a proven/unproven claim."""
+    d = build_report_data(_ws(tmp_path), "src")
+    syn = d["synthesis"]
+    assert syn["counts"]["total"] == 2
+    grades = {r["slug"]: r["grade"] for r in syn["studies_index"]}
+    assert grades["reuse-ok"] == "supported"
+    assert grades["trap"] == "refuted"
+    # the refuted study surfaces as a prominent negative-result contradiction
+    negs = [c for c in syn["contradictions"] if c["kind"] == "negative-result"]
+    assert any(c["studies"] and c["studies"][0]["slug"] == "trap" for c in negs)
+    # claim status is derived, not asserted: refuted -> unsupported, supported -> supported
+    claim = {r["slug"]: r["claim_status"] for r in syn["studies_index"]}
+    assert claim["trap"] == "unsupported" and claim["reuse-ok"] == "supported"
+
+
+def test_report_studies_are_cards_in_main_no_supplement():
+    """Studies render as collapsible cards in a single main 'Studies' section
+    (renderStudies → renderStudy), and the Technical supplement is removed, so
+    each study appears exactly once."""
+    from pathlib import Path as _P
+    import vivarium_workbench as _vw
+    tpl = (_P(_vw.__file__).parent / "templates" / "investigation-report.html").read_text(encoding="utf-8")
+    for fn in ("function execSummary", "function renderStudies", "function renderStudy",
+               "function claimEvidenceMap"):
+        assert fn in tpl, fn
+    # the Technical supplement wrapper is gone (studies are not duplicated there)
+    assert '<details class="supplement"' not in tpl
+    assert 'id="supplement"' not in tpl
+    # the main render pipeline renders the Studies section (cards), exactly once
+    i = tpl.index("function render(inv)")
+    body = tpl[i:i + 2000]
+    assert "renderStudies(inv)" in body
+    assert body.count("renderStudies(inv)") == 1
+    assert 'id="studies"' in tpl
+
+
+def test_card_template_wires_figure_first_section7_slots():
+    """Each study card renders the §7 figure-first narrative: question (the serif
+    lead) → hypothesis + discriminating control → model + key assumptions →
+    decisive figure → finding → verdict → primary limitation → downstream
+    state-transfer, with the supporting material in a collapsed Technical record.
+    Guards the slot order + the graceful degrade (no display flag → plain
+    Visualizations section, not an empty decisive-figure slot)."""
+    from pathlib import Path as _P
+    import vivarium_workbench as _vw
+    tpl = (_P(_vw.__file__).parent / "templates" / "investigation-report.html").read_text(encoding="utf-8")
+    i = tpl.index("function renderStudy(")
+    card = tpl[i:tpl.index("function reportMode(", i)]
+    # the eight §7 slot labels are wired into the card
+    for slot in ("Hypothesis & discriminating control", "Model & key assumptions",
+                 "Decisive figure", "Finding", "Verdict", "Primary limitation",
+                 "Downstream state-transfer"):
+        assert slot in card, slot
+    # figures are split by the declared display intent, not all dumped inline
+    assert "anyFigFlagged" in card
+    assert "im.display==='primary'" in card and "im.display==='mechanism'" in card
+    # graceful degrade: no flag anywhere → a plain Visualizations section
+    assert "'Visualizations'" in card
+    # supporting material collapses into one Technical record expander
+    assert 'details class="exp tech-record"' in card
+    # the §7 data fields are consumed
+    assert "s.primary_limitation" in card and "s.handoff" in card
+    assert "s.honest_caveat" in card and "s.proposed_controls" in card
+
+
+def test_report_builder_stamps_display_intent_onto_figures():
+    """The builder carries each visualization's declared `display:` intent onto its
+    embedded figure, joining on a normalized name so a humanized gallery/HTML stem
+    still matches its declared entry."""
+    from vivarium_workbench.lib.investigation_report import _norm_fig_name
+    # declared slug and its humanized render collapse to the same join key
+    assert _norm_fig_name("carbon-fixation-phase-map") == _norm_fig_name("Carbon Fixation Phase Map")
+    assert _norm_fig_name("electrochemistry-mechanism-map") == _norm_fig_name("Electrochemistry Mechanism Map")
+    # distinct names do not collide
+    assert _norm_fig_name("growth-division") != _norm_fig_name("growth-division-map")
+    assert _norm_fig_name(None) == ""
+
+
+def test_string_evidence_in_finding_does_not_crash_report(tmp_path):
+    """A finding whose ``evidence`` is a prose STRING (not a {observed, units}
+    dict) must not crash the whole report. ``_build_synthesis`` reads
+    ``evidence.get("observed")``; before the isinstance guard a string evidence
+    raised ``'str' object has no attribute 'get'`` and zeroed out every report
+    for the investigation."""
+    _write(tmp_path / "workspace.yaml", {"schema_version": 2, "name": "tw", "package_path": "pkg"})
+    _write(tmp_path / "investigations" / "syn" / "investigation.yaml", {
+        "name": "syn", "title": "Synthesis", "status": "complete",
+        "question": "Does string evidence render?",
+        "executive": {"what_is_this": "x", "verdict": "ok", "verdict_status": "passed"},
+        "studies": ["s1"],
+    })
+    _write(tmp_path / "studies" / "s1" / "study.yaml", {
+        "name": "s1", "title": "S1", "confidence": "Accepted", "gate_status": "passed",
+        "claim": "c",
+        "findings": [{"id": "F1", "status": "confirms",
+                      "statement": "a finding whose evidence is a plain string.",
+                      "evidence": "measured qualitatively; no structured observed/units"}],
+        "runs": [{"name": "s1", "status": "completed",
+                  "outcomes": {"G": {"result": "PASS", "detail": "ok"}}}],
+        "conclusion": "ok.",
+    })
+    data = build_report_data(tmp_path, "syn")  # must not raise
+    html = render_html(data)
+    assert len(html) > 0

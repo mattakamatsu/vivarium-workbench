@@ -8,7 +8,8 @@ Returns (response_dict, status_code). File side-effects only — no HTTP,
 no server imports, no workstream/git operations.
 
 The 11 study-CRUD ``_for_test`` seams are moved here verbatim from server.py.
-The server keeps name-shims for backward compatibility with test imports.
+The tests and the FastAPI routes import these builders from here; ``server.py``
+no longer has the seams.
 
 Batch 19 of the FastAPI strangler-fig migration (POST phase, Phase C).
 """
@@ -64,7 +65,7 @@ def _v4_baseline_not_yet_materialized(spec: dict) -> bool:
         return False
     if spec.get("baseline"):
         return False  # already materialized as real data — safe to edit directly
-    return bool((spec["conditions"].get("baseline") or {}).get("composite"))
+    return bool(_study_spec_lib.baseline_head(spec["conditions"].get("baseline")).get("composite"))
 
 
 # ---------------------------------------------------------------------------

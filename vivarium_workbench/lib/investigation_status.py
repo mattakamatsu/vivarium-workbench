@@ -1,14 +1,14 @@
 """Investigation status derivation + iset-summary, as library code.
 
 Extracted from ``server.py`` so the FastAPI app (and tests) can build the
-``/api/investigation-summaries`` payload without reaching into the 16.9k-line stdlib server.
+``/api/investigation-summaries`` payload without reaching into the stdlib server.
 Everything here is parameterized by ``ws_root`` (no module-level WORKSPACE
 global) and the one workspace-coupled dependency — "does this study have any
-runs?" — is *injected* as ``study_has_runs`` so the server's runs.db reader
-stays where it is.
+runs?" — is *injected* as ``study_has_runs`` so the runs.db reader stays where
+it is.
 
-``server.py`` keeps thin back-compat shims (``_iter_iset_dirs``,
-``_build_iset_summary_for_test``, …) that delegate here.
+The FastAPI app calls the builders here directly; ``lib.iset_test_shims``
+(re-exported from ``server.py`` for external repos) also delegates here.
 """
 
 from __future__ import annotations
@@ -34,6 +34,11 @@ _STUDY_STATUS_COMPLETE = frozenset({"complete", "ran", "passed"})
 _STUDY_STATUS_DONE_ROLLUP = _STUDY_STATUS_COMPLETE | frozenset({"evaluated", "decided"})
 _STUDY_STATUS_RUNNING = frozenset({"running", "implementing", "runnable", "analyzing"})
 _STUDY_STATUS_PLANNED = frozenset({"planned", "planning"})
+# `gate_status` is an evaluation VERDICT axis, not an execution axis. These values
+# mean the study RAN and was EVALUATED and its pre-registered gate was NOT met —
+# i.e. the hypothesis was refuted. That is a valid negative result, NOT a run
+# failure, so it must not roll a study (or its investigation) up to "failed".
+_GATE_VERDICT_REFUTED = frozenset({"failed", "failed_evaluation", "refuted"})
 
 # Multi-axis status truth, most-downstream first. The legacy top-level ``status``
 # field is deprecated (and often stale — e.g. a leftover ``status: running`` from
@@ -94,13 +99,25 @@ def _study_display_status(ws_root: Path, slug: str, spec: dict) -> str:
         return "running"
 
     status = None
+    chosen_axis = None
     for axis in _MULTI_AXIS_PRECEDENCE:
         v = spec.get(axis)
         if v:
             status = str(v).strip()
+            chosen_axis = axis
             break
     if not status:
         status = str(spec.get("status") or "planning").strip()
+
+    # A refuted/failed GATE verdict is an evaluation outcome, not an execution
+    # failure: the study ran and was evaluated. Report it as "evaluated" (a done
+    # state) so a refuted hypothesis never makes the study — or, via the roll-up,
+    # its whole investigation — read "failed". The refutation is still surfaced
+    # separately as the study's verdict (the two-axis execution × verdict model).
+    # Genuine failures come from the execution axes (e.g. simulation_status) or an
+    # explicit invalid/error status, which are left untouched.
+    if chosen_axis == "gate_status" and status.lower() in _GATE_VERDICT_REFUTED:
+        status = "evaluated"
 
     if status.lower() in _STUDY_STATUS_RUNNING:
         # No live run → a running-ish headline is stale. Demote to the first
@@ -267,13 +284,20 @@ def build_iset_summary(
         try:
             from vivarium_workbench.lib.investigation_figures import build_investigation_figures
             _figs = build_investigation_figures(ws_root, spec.get("name", d.name))
-            n_figures = len(_figs.get("files") or []) or _figs.get("n_composites", 0)
+            n_figures = (len(_figs.get("files") or []) or _figs.get("n_composites", 0)
+                         or _figs.get("n_output_studies", 0))
         except Exception:
             n_figures = 0
         out.append({
             "name":             spec.get("name", d.name),
             "title":            spec.get("title", spec.get("name", d.name)),
             "status":           spec.get("status", "planning"),
+            # The authored verdict rollup a reviewer lands on first (from the
+            # executive block, falling back to the lifecycle status). Surfaced
+            # here so the investigations list can badge each card without
+            # fetching the full detail.
+            "verdict_status":   (spec.get("executive") or {}).get("verdict_status")
+                                or spec.get("status") or "planning",
             "effective_status": compute_investigation_status(statuses, has_runs=has_runs),
             "description":      spec.get("description", ""),
             "question":         spec.get("question", ""),
@@ -298,6 +322,8 @@ def build_iset_summary(
             "name":             fi["name"],
             "title":            fspec.get("title", fi["name"]),
             "status":           fspec.get("status", "planning"),
+            "verdict_status":   (fspec.get("executive") or {}).get("verdict_status")
+                                or fspec.get("status") or "planning",
             "effective_status": "federated",
             "description":      fspec.get("description", ""),
             "question":         fspec.get("question", ""),

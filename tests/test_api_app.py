@@ -39,15 +39,19 @@ def test_health(client):
 
 
 def test_server_version_shape(client):
-    """GET /api/server-version returns {"git_rev", "version"} — both strings,
-    never absent. This is the exact shape the /viva-* skills match on for
-    skill<->server skew detection."""
+    """GET /api/server-version returns {"git_rev", "version", "boot_id"} — all
+    strings, never absent. git_rev/version are what the /viva-* skills match on
+    for skill<->server skew detection; boot_id is a per-process id the SPA uses
+    to notice the server was restarted (static/server-reload.js)."""
     r = client.get("/api/server-version")
     assert r.status_code == 200
     body = r.json()
-    assert set(body.keys()) == {"git_rev", "version"}
+    assert set(body.keys()) == {"git_rev", "version", "boot_id"}
     assert isinstance(body["git_rev"], str) and body["git_rev"]
     assert isinstance(body["version"], str) and body["version"]
+    assert isinstance(body["boot_id"], str) and body["boot_id"]
+    # boot_id is stable within one server process
+    assert client.get("/api/server-version").json()["boot_id"] == body["boot_id"]
 
 
 def test_server_version_available_in_readonly(client, monkeypatch):
@@ -60,7 +64,7 @@ def test_server_version_available_in_readonly(client, monkeypatch):
     rc = TestClient(app)
     r = rc.get("/api/server-version")
     assert r.status_code == 200
-    assert set(r.json().keys()) == {"git_rev", "version"}
+    assert set(r.json().keys()) == {"git_rev", "version", "boot_id"}
 
 
 # ---------------------------------------------------------------------------
@@ -3126,6 +3130,22 @@ class TestStaticRoutes:
         assert r.headers["content-type"] == "text/html"
         assert r.headers["cache-control"] == "no-store"
         assert r.text == "<loom/>"
+
+    def test_bigraph_loom_missing_bundle_serves_guard_page(self, client, tmp_path, monkeypatch):
+        # When the vendored _dist is absent (e.g. the server was launched from an
+        # editable install whose source dir was later moved/deleted), the HTML
+        # entry must serve a VISIBLE guarded error page (503) rather than an empty
+        # 404 that leaves the composite-card graph view a blank iframe pane.
+        gone = tmp_path / "loom-gone" / "_dist"
+        monkeypatch.setattr("vivarium_workbench.loom_assets.asset_dir", lambda: gone, raising=False)
+        r = client.get("/bigraph-loom/index.html")
+        assert r.status_code == 503
+        assert r.headers["content-type"] == "text/html"
+        assert "bigraph-loom" in r.text          # the guard marker the smoke check keys on
+        assert "missing" in r.text.lower()       # states the cause
+        assert str(gone) in r.text               # names the expected location
+        # A missing *asset* (not the HTML entry) still 404s — only the entry is guarded.
+        assert client.get("/bigraph-loom/assets/index.js").status_code == 404
 
     def test_parsimony_404_when_no_dir(self, client, monkeypatch):
         monkeypatch.setattr(api_app._static_serving, "parsimony_viewer_dir", lambda: None)

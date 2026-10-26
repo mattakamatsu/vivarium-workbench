@@ -202,9 +202,9 @@ class ChartPayload(BaseModel):
 class StudyChartsPayload(BaseModel):
     """``GET /api/study-charts/<slug>`` payload.
 
-    Source: ``lib.study_charts.build_study_charts_payload`` (the single
-    implementation shared by the FastAPI seam and the stdlib server's
-    ``_study_charts_payload`` forwarder). Every field below is always present.
+    Source: ``lib.study_charts.build_study_charts_payload`` (called directly by
+    the FastAPI seam and ``publish.build_bundle``). Every field below is always
+    present.
     """
 
     study: str
@@ -227,6 +227,9 @@ class InvestigationSummary(BaseModel):
     name: str
     title: Optional[str] = None
     status: Optional[str] = None
+    # Authored verdict rollup (executive.verdict_status, else status) so the
+    # sidebar can badge each card without fetching the full detail.
+    verdict_status: Optional[str] = None
     effective_status: Optional[str] = None
     description: Optional[str] = None
     question: Optional[str] = None
@@ -245,10 +248,10 @@ class InvestigationSummary(BaseModel):
 class InvestigationSummariesPayload(BaseModel):
     """``GET /api/investigation-summaries`` payload.
 
-    The stdlib handler returns ``{"investigations": [...]}`` (an object), and
-    the client reads ``j.investigations`` — so the payload MUST be wrapped, not
-    a bare array. (The first FastAPI port returned a bare list, which made the
-    Investigations page render "No investigations declared".)
+    The client reads ``j.investigations``, so the payload MUST be wrapped as
+    ``{"investigations": [...]}`` (an object), not a bare array. (The first
+    FastAPI port returned a bare list, which made the Investigations page render
+    "No investigations declared".)
     """
 
     investigations: list[InvestigationSummary] = []
@@ -524,6 +527,37 @@ class CatalogPayload(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     modules: list[CatalogModule] = []
+
+
+class StructuredResourcesPayload(BaseModel):
+    """``GET /api/structured-resources`` payload
+    (``lib.structured_resources.load_structured_resources``).
+
+    A workspace's curated ``structured_resources`` vg_data manifest, grouped by
+    resource ``type`` plus a ``paper-reference`` lookup by id (so the Resources
+    tab can cross-link each ``references: [id]`` to its citation card).
+
+    ``available`` is ``False`` when the workspace ships no manifest — the tab
+    then stays hidden.  Per-resource shapes are type-specific (lipid-structure,
+    reaction-pathway, evidence-dataset, imported-engine, paper-reference) and
+    vary widely, so each grouped entry is a passthrough ``dict`` rather than a
+    tight model; ``extra="allow"`` also forwards any future top-level keys.
+    ``evidence_dataset_qa_rule`` is the manifest-level QA rule the Resources tab
+    renders once as a banner above the evidence-dataset group.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    available: bool = False
+    name: Optional[str] = None
+    version: Optional[str] = None
+    description: Optional[str] = None
+    evidence_dataset_qa_rule: Optional[str] = None
+    type_order: list[str] = []
+    groups: dict[str, list[dict]] = {}
+    references_by_id: dict[str, dict] = {}
+    counts: dict[str, int] = {}
+    n_resources: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -1079,6 +1113,10 @@ class StudyReadouts(BaseModel):
     composite: str
     rows: list[ReadoutRow]
     note: str = ""
+    # Design-time emitter & config summary (kind, interval, scope, output_dir)
+    # from ``readouts_views._emitter_block`` — the Readouts tab's one-line emitter
+    # summary reads this. Free-form dict (always computable from the spec).
+    emitter: Optional[dict] = None
     # The emit plan could not be built (rows are authored-only, ``unverified``).
     # ``remote_build`` marks the EXPECTED case (a materialized repo@commit with no
     # local ParCa cache) so the UI can show a soft notice instead of a hard error.
@@ -1887,6 +1925,17 @@ class ProposedInputDecisionBody(BaseModel):
     investigation: Optional[str] = None
     item_id: Optional[Any] = None
     decision: Optional[str] = None
+
+
+class ResolveDecisionBody(BaseModel):
+    """POST /api/investigation-decision-resolve {investigation, index, resolution, question?}"""
+
+    model_config = ConfigDict(extra="allow")
+
+    investigation: Optional[str] = None
+    index: Optional[Any] = None
+    resolution: Optional[str] = None
+    question: Optional[str] = None
 
 
 class StudySeedFollowupBody(BaseModel):
@@ -2934,8 +2983,8 @@ class RenderResponse(BaseModel):
 class VisualizationAcceptResponse(BaseModel):
     """200-path payload for ``POST /api/visualization-accept`` — ``{"ok": True}``.
 
-    The live server commits via ``_active_branch_action``; the FastAPI path
-    defers that commit to the flip and returns ``{ok: True}`` on success.  The
+    The FastAPI path returns ``{ok: True}`` on success; the git commit is not
+    yet wired under the FastAPI seam.  The
     error paths (``{"error": ...}``, HTTP 400/404/500) are returned via
     ``JSONResponse``, not this model.
 
@@ -3002,23 +3051,6 @@ class StudyGradeRequest(BaseModel):
     study: str
 
 
-class RerunResult(BaseModel):
-    """Result of ``POST /api/study-reproduce`` — the new run's launch result plus
-    rerun provenance (``origin``, and on success the replayed ``reran`` run_id).
-
-    ``extra="allow"``: the wrapped launcher (``study_runs.launch_into_study``
-    / ``cli_runs.run_composite``) contributes a variable result shape
-    (``run_id``, ``status``, ...); only the fields both callers control here
-    are typed.
-    """
-
-    model_config = ConfigDict(extra="allow")
-
-    run_id: Optional[str] = None
-    origin: Optional[str] = None
-    status: Optional[str] = None
-    error: Optional[str] = None
-
 
 class StudyReproduceRequest(BaseModel):
     """POST /api/study-reproduce request body — ``{"study", "run_id"}``.
@@ -3053,23 +3085,6 @@ class InvestigationRerunRequest(BaseModel):
 
     investigation: str = ""
 
-
-class InvestigationRerunResult(BaseModel):
-    """Result of ``POST /api/investigation-rerun`` — the batch outcome across
-    an investigation's member studies: the topological execution ``order``
-    computed over the ``inputs.from`` DAG (reproducible-rerun-spine Task 7 /
-    G2), which launched, which were ``skipped`` because an upstream failed or
-    was itself skipped, which errored, and how many succeeded.
-    """
-
-    model_config = ConfigDict(extra="allow")
-
-    investigation: Optional[str] = None
-    order: Optional[list] = None
-    launched: Optional[list] = None
-    skipped: Optional[list] = None
-    errors: Optional[list] = None
-    count: Optional[int] = None
 
 
 class InvestigationResolveRequest(BaseModel):
@@ -3549,3 +3564,47 @@ class AiCapabilitiesPayload(BaseModel):
     writes: int
     excluded: list[str]
 
+
+
+class ComparisonEngineRun(BaseModel):
+    """One engine's run of one job (``diagnostics.runs.<model>.<job>.<engine>``)."""
+
+    status: str                      # ok | unavailable | error | ...
+    runtime_s: Optional[float] = None
+    n_points: Optional[int] = None
+    error: str = ""
+
+
+class ComparisonJob(BaseModel):
+    """One ``comparisons.<model>.<job>`` entry, reduced for display
+    (``lib/study_comparison.py``). ``matrix`` is the engine-by-engine NRMSE
+    (null where a cell was non-finite or absent); the per-species ``pairs``
+    blobs are intentionally not carried."""
+
+    model: str
+    job: str
+    engines: list[str]
+    matrix: dict[str, dict[str, Optional[float]]]
+    max_nrmse: Optional[float] = None
+    worst_pair: Optional[list[str]] = None
+    bucket: Optional[str] = None
+    bucket_label: Optional[str] = None
+    closeness_bucket_label: Optional[str] = None
+    runs: dict[str, ComparisonEngineRun] = Field(default_factory=dict)
+
+
+class ComparisonBucketCount(BaseModel):
+    label: str
+    count: int
+
+
+class StudyComparison(BaseModel):
+    """The ``comparison`` block of ``GET /api/study-results`` when the latest
+    run's state carries cross-engine comparisons. ``jobs`` is worst-first;
+    ``buckets`` is best-to-worst."""
+
+    n_models: int
+    n_jobs: int
+    engines: list[str]
+    buckets: list[ComparisonBucketCount]
+    jobs: list[ComparisonJob]

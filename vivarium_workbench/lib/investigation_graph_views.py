@@ -20,6 +20,15 @@ from investigation_contracts import validate_chain
 # report-card verdicts (mirrors report_views._PRE_EVAL_STATUSES).
 _PRE_EVAL_STATUSES = frozenset({"build", "planned", "implementation", "design", "pending", ""})
 
+# Two-axis ontology derivation (execution_status × verdict) + edge-relation
+# typing live in the shared study_ontology module so this graph builder and the
+# study-card detail serializer (report_views) can never drift.
+from vivarium_workbench.lib.study_ontology import (  # noqa: E402
+    canon_relation as _canon_relation,
+    derive_execution_status as _derive_execution_status,
+    derive_verdict as _derive_verdict,
+)
+
 
 def _label(node: dict) -> str:
     s = (node.get("statement") or "").strip()
@@ -103,6 +112,18 @@ def build_investigation_graph(ws_root: Path, inv_slug: str) -> tuple[dict, int]:
                     _node_status = "evaluated"
             except Exception:  # noqa: BLE001
                 pass
+        # Authored edge relations (RFC-0006 Tier 2 — the unified relations: reads
+        # the enriched parent_studies entries, falling back to legacy
+        # parent_relations). Carries the real leads-to/alternative-to/refutes/
+        # precedes typing instead of only the synthesized input/prerequisite rel.
+        try:
+            from viva_superpowers.relations import study_relations as _sr
+            _rels = _sr(study_spec)
+        except Exception:  # noqa: BLE001
+            _rels = [r for r in (study_spec.get("parent_relations") or []) if isinstance(r, dict)]
+        _rel_by_parent = {r["study"]: r["relation"]
+                          for r in _rels
+                          if isinstance(r, dict) and r.get("study") and r.get("relation")}
         _node = {"id": f"study/{slug}", "slug": slug, "type": "study",
                  "label": study_spec.get("title") or study_spec.get("name") or slug,
                  "status": _node_status}
@@ -115,6 +136,17 @@ def build_investigation_graph(ws_root: Path, inv_slug: str) -> tuple[dict, int]:
             _node["confidence"] = _dc(study_spec)
         except Exception:  # noqa: BLE001 — viva_superpowers optional; frontend falls back
             pass
+        # Two-axis ontology (execution_status × verdict) + evidence_tier. The
+        # execution axis (what happened) is always derived so every node has a
+        # Progress pill; the verdict (what the evidence supports) is only set when
+        # authored or derivable, so an unmarked study shows "pending". Authored
+        # fields win over derivation.
+        _node["execution_status"] = _derive_execution_status(study_spec, _node_status)
+        _verdict = _derive_verdict(study_spec)
+        if _verdict:
+            _node["verdict"] = _verdict
+        if study_spec.get("evidence_tier"):
+            _node["evidence_tier"] = study_spec["evidence_tier"]
         studies_out.append(_node)
         if use_members:
             # New reference model: edges are derived from this member's
@@ -127,8 +159,12 @@ def build_investigation_graph(ws_root: Path, inv_slug: str) -> tuple[dict, int]:
                 for inp in interface["inputs"]:
                     src = inp["from"]
                     if src in member_set:
-                        study_edges.append({"source": f"study/{src}", "target": f"study/{slug}",
-                                           "rel": "input", "artifact": inp["artifact"]})
+                        _e = {"source": f"study/{src}", "target": f"study/{slug}",
+                              "rel": "input", "artifact": inp["artifact"]}
+                        _canon = _canon_relation(_rel_by_parent.get(src))
+                        if _canon:
+                            _e["relation"] = _canon
+                        study_edges.append(_e)
         else:
             # Legacy path: edges from pipeline_gate.prerequisites.
             # normalize_dag_edges injects a "tests-passed" default condition; the
@@ -140,9 +176,12 @@ def build_investigation_graph(ws_root: Path, inv_slug: str) -> tuple[dict, int]:
                         for pr in (prereqs or [])
                         if isinstance(pr, dict) and pr.get("study") and "condition" in pr}
             for pre in normalize_dag_edges(study_spec):
-                study_edges.append({"source": f"study/{pre['study']}", "target": f"study/{slug}",
-                                   "rel": "prerequisite",
-                                   "condition": explicit.get(pre["study"], "")})
+                _e = {"source": f"study/{pre['study']}", "target": f"study/{slug}",
+                      "rel": "prerequisite", "condition": explicit.get(pre["study"], "")}
+                _canon = _canon_relation(_rel_by_parent.get(pre["study"]))
+                if _canon:
+                    _e["relation"] = _canon
+                study_edges.append(_e)
         nodes = load_study_nodes(ws_root, slug)
         derived = False
         if not nodes:
@@ -164,3 +203,96 @@ def build_investigation_graph(ws_root: Path, inv_slug: str) -> tuple[dict, int]:
 
     return {"investigation": inv_slug, "studies": studies_out,
             "study_edges": study_edges, "chains": chains}, 200
+
+
+def _member_slug(entry):
+    """Normalize one member-list entry (bare slug or {study|slug|name: ...})."""
+    if isinstance(entry, str):
+        return entry or None
+    if isinstance(entry, dict):
+        return entry.get("study") or entry.get("slug") or entry.get("name")
+    return None
+
+
+def _empty_argument_overlay(inv_slug: str) -> tuple[dict, int]:
+    return {"investigation": inv_slug, "claims": {}, "edges": [],
+            "narrative": {"units": [], "limitations": [], "open_questions": []},
+            "gaps": [], "gates": [], "decisions": [], "available": False}, 200
+
+
+def build_argument_overlay(ws_root, inv_slug, *, derive_fn=None, narrate_fn=None,
+                           audit_fn=None):
+    """Server-side Argument/Narrative projection for one investigation (RFC-0005).
+
+    Loads the investigation + its member study specs and projects the argument
+    graph (`derive_argument`), the ordered narrative (`narrate`), and the audit
+    gaps (`audit`) from the ``viva_superpowers`` knowledge layer. Read-only and
+    tolerant: unknown investigation -> 404; a missing/raising derivation layer ->
+    an empty ``available: False`` payload with 200 (the UI degrades gracefully).
+    The derivation functions are injectable for testing without the dependency.
+    """
+    ws_root = Path(ws_root)
+    wp = WorkspacePaths.load(ws_root)
+    spec_path = wp.investigations / inv_slug / "investigation.yaml"
+    if not spec_path.is_file():
+        return {"error": f"no investigation.yaml for {inv_slug!r}"}, 404
+    try:
+        spec = yaml.safe_load(spec_path.read_text(encoding="utf-8")) or {}
+    except Exception:  # noqa: BLE001
+        return {"error": f"unreadable investigation.yaml for {inv_slug!r}"}, 404
+
+    if derive_fn is None or narrate_fn is None or audit_fn is None:
+        try:
+            from viva_superpowers.argument_store import derive_argument
+            from viva_superpowers.narrative import audit as _audit, narrate as _narrate
+        except Exception:  # noqa: BLE001 — derivation layer absent: degrade, never 500
+            return _empty_argument_overlay(inv_slug)
+        derive_fn = derive_fn or derive_argument
+        narrate_fn = narrate_fn or _narrate
+        audit_fn = audit_fn or _audit
+
+    members = spec.get("members") if spec.get("members") is not None else (spec.get("studies") or [])
+    studies_by_slug: dict[str, dict] = {}
+    for entry in members:
+        slug = _member_slug(entry)
+        if not slug:
+            continue
+        try:
+            sp = wp.study_dir(slug, must_exist=True) / "study.yaml"
+        except FileNotFoundError:
+            continue
+        if not sp.is_file():
+            continue
+        try:
+            studies_by_slug[slug] = yaml.safe_load(sp.read_text(encoding="utf-8")) or {}
+        except Exception:  # noqa: BLE001 — skip an unloadable study, never fatal
+            continue
+
+    try:
+        graph = derive_fn(spec, studies_by_slug)
+        narrative = narrate_fn(graph, question=spec.get("question"))
+        gaps = audit_fn(narrative, graph)
+    except Exception:  # noqa: BLE001 — a derivation failure degrades, never 500s
+        return _empty_argument_overlay(inv_slug)
+
+    # Synthesis spine (Plan-progress) + unified open calls (Decisions). Tolerant:
+    # if viva_superpowers.synthesis isn't importable the UI just omits them.
+    gates: list = []
+    decisions: list = []
+    try:
+        from viva_superpowers.synthesis import open_calls, synthesize_gates
+        gates = synthesize_gates(spec, graph.get("claims", {}))
+        decisions = open_calls(spec, graph.get("claims", {}), gaps)
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {
+        "investigation": inv_slug,
+        "claims": graph.get("claims", {}),
+        "edges": graph.get("edges", []),
+        "narrative": narrative,
+        "gaps": gaps,
+        "gates": gates,
+        "decisions": decisions,
+        "available": True,
+    }, 200

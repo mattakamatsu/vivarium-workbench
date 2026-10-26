@@ -4,11 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vivarium-workbench"
-version = "0.4.0"
+version = "0.4.1"
 description = "Web-based workbench for Vivarium / process-bigraph workspaces"
 authors = [{name = "Vivarium Collective", email = "team@vivarium-collective.org"}]
 requires-python = ">=3.11"
 dependencies = [
+    # C.M. 261014: The workbench has similar test failures on windows as viva-superpowers
+    # related to os.kill. As before, psutil is being imported to manage process checks
+    # across systems.
+    "psutil>=5.9",
     # boto3: the remote analysis figures read S3 directly (lib/remote_analysis_figures.py,
     # #1072/#1078). Without it that path reports s3-unavailable in the image.
     "boto3>=1.34",
@@ -20,13 +24,24 @@ dependencies = [
     "pydantic>=2",
     "fastapi>=0.110",
     "uvicorn>=0.29",
+    # Runtime, not dev-only (#1280): the dashboard Tests tab's
+    # POST /api/study-tests-run shells out to `python -m pytest --json-report`
+    # (lib/study_tests.py) and parses the JSON report. That `--json-report` flag
+    # comes from the pytest-json-report plugin, so the runtime feature needs it in
+    # a NORMAL install (e.g. vivarium-workbench[chat]) — not just in `[dev]`, where
+    # it used to live. Without it pytest aborts with a usage error (exit code 4)
+    # and the endpoint returned an opaque "no JSON report" note. This also pulls
+    # pytest itself transitively (pytest-json-report requires pytest), so the
+    # subprocess invocation resolves in a plain install. (Kept in `[dev]` too, so
+    # dev installs are unchanged.)
+    "pytest-json-report>=1.5",
     # Floor, not decoration: `lib/artifacts/hashing.py` re-exports
     # `process_bigraph.artifacts.artifact_id` instead of hand-porting it.
     # 1.7.0 is the release that narrows whole floats correctly, so `seed: 1`
     # and `seed: 1.0` are one address — an older pbg computes a DIFFERENT
     # address, which is a silent cache miss, so this floor must not slip.
     # `migrate-artifacts` also needs 1.7.0's `legacy_artifact_id`.
-    "process-bigraph>=1.8.4",
+    "process-bigraph>=1.9.1",
     # SQLiteEmitter (and ParquetEmitter) were extracted from process-bigraph at
     # 1.4.17 into the focused emitters library; pb's `process_bigraph.emitter`
     # only re-exports SQLiteEmitter when the emitters lib is installed. The
@@ -56,17 +71,17 @@ dependencies = [
     # `polars` unconditionally at module level — not lazily like duckdb/xarray.
     # Without this extra, `polars` is absent and discover_generators skips
     # run_reader entirely (ModuleNotFoundError: No module named 'polars').
-    "viva-emitters[sqlite,xarray,parquet]>=0.2.3",
+    "viva-emitters[sqlite,xarray,parquet]>=0.4.3",
     "xarray>=2026.04",
     # Uncapped (>= not ~=): ~=3.1.6 excluded 3.2.x — a downgrade for py3.12+ vs
     # the prior version-split. The [test] extra below uses a bare `zarr`, so
     # >=3.1.6 keeps the runtime + test specifiers aligned (a floor, not a cap).
     "zarr>=3.1.6",
-    "bigraph-schema>=1.4.3",
+    "bigraph-schema>=1.8.1",
     # REBRAND: was `pbg-superpowers>=0.14.0`. The pbg-superpowers repo was renamed
     # to `viva-superpowers` (the git URL redirects; `main` now builds the
     # `viva-superpowers` distribution), and this package's own code imports
-    # `viva_superpowers.*` (30+ call sites), so the declared dist must be
+    # `viva_superpowers.*` (100+ import statements), so the declared dist must be
     # viva-superpowers. Crucially, viva-superpowers `main` migrated its emitter
     # dependency from `pbg-emitters` to `viva-emitters>=0.2.3` — so sourcing it
     # from `main` (below) is what keeps the stale standalone `pbg-emitters` out of
@@ -84,6 +99,18 @@ dependencies = [
     # `polars` is absent and discover_generators skips study_evaluator,
     # readout_resolver, readout_migration, and readout_validation
     # (ModuleNotFoundError: No module named 'polars').
+    #
+    # CORE — do NOT move this to the `chat` extra. The library (not the /viva-*
+    # skills it also ships) is the workbench's deterministic domain layer, not an
+    # AI dependency: no LLM SDK, and tests/test_no_ai_deps.py allows importing it.
+    # As of v0.4.1, 14 `lib/` modules import it unguarded at module scope and
+    # `api/app.py` cannot be imported without `lib/workspaces_mutations.py` and
+    # `lib/workspaces_process_views.py` resolving it. Even with those two made
+    # lazy the server would boot but degrade: study detail silently loses its
+    # verdict/derived-status fields and the catalog/linkage/lint views come back
+    # empty (still HTTP 200), while other routes (e.g. /api/workspaces) fail with
+    # 500. The hosted image is currently built without `[chat]` (Dockerfile).
+    # Background: docs/ARCHITECTURE.md, "Coupling note".
     "viva-superpowers[evaluator]>=0.23.0",
     # viva-superpowers requires viva-basic-processes, which is not yet on
     # PyPI. Declare it BARE here and supply the git URL via [tool.uv.sources]
@@ -167,7 +194,15 @@ vivarium-dashboard-publish = "vivarium_workbench.publish:main"
 # viva-superpowers ships a release that requires viva-emitters.
 viva-superpowers = { git = "https://github.com/vivarium-collective/viva-superpowers.git", branch = "main" }
 viva-basic-processes = { git = "https://github.com/vivarium-collective/viva-basic-processes.git", branch = "main" }
-viva-catalog = { git = "https://github.com/vivarium-collective/viva-marketplace.git", branch = "main" }
+# Pinned to a REV, not `branch = "main"`: a fresh `uv lock` resolved
+# viva-marketplace.git@main to a stale ancestor (3e43bc60) whose package name was
+# still the pre-rename `viva-marketplace`, failing "metadata name
+# `viva-marketplace` does not match given name `viva-catalog`" and blocking every
+# repo that locks workbench. Pin to 4e72e3b7 — the post-rename commit this repo's
+# own lock already resolved to and whose registry CI verifies (contains v2ecoli;
+# test_catalog_install_source). (The newest HEAD a0bb822 is post-rename too, but a
+# bot `refresh registry` commit dropped v2ecoli from its index.) Bump deliberately.
+viva-catalog = { git = "https://github.com/vivarium-collective/viva-marketplace.git", rev = "4e72e3b7f6c88d9683ae113a58e59bcafc5efb65" }
 viva-workspace = { git = "https://github.com/vivarium-collective/viva-workspace.git", branch = "main" }
 # investigation-contracts is declared bare in [project.dependencies] (kept out
 # of published metadata) and is not on PyPI; supply its git URL here so `uv
@@ -297,6 +332,8 @@ python_version = "3.11"
 files = [
     "vivarium_workbench/lib/startup.py",
     "vivarium_workbench/lib/models.py",
+    "vivarium_workbench/lib/field_migrate.py",
+    "vivarium_workbench/lib/structured_resources.py",
     "vivarium_workbench/lib/active_workspace.py",
     "vivarium_workbench/lib/investigation_status.py",
     "vivarium_workbench/lib/saved_visualizations.py",
@@ -312,6 +349,7 @@ files = [
     "vivarium_workbench/lib/study_enrichment.py",
     "vivarium_workbench/lib/rigor_views.py",
     "vivarium_workbench/lib/observables_views.py",
+    "vivarium_workbench/lib/study_comparison.py",
     "vivarium_workbench/lib/composite_state_views.py",
     "vivarium_workbench/lib/composite_run_views.py",
     "vivarium_workbench/lib/composite_test_run_views.py",

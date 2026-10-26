@@ -5,11 +5,9 @@ engine extraction, phase E4) — the orchestration stage that drives a study run
 end to end: resolve the study spec, build/resolve the baseline (or variant)
 composite state, dispatch the simulation subprocess (or delegate an ensemble
 sweep to v2ecoli-workflow), then fire the post-run side-effects (render viz,
-post-run scripts, analyses, outcome sync). The legacy server.py
-``_post_study_run_*_for_test`` functions now delegate to the functions here via
-thin name-shims, keeping their route handlers + test imports intact and the live
-path byte-identical (the route handlers call ``_post_study_run_*_for_test(WORKSPACE,
-body)``, so ``ws_root`` is ``WORKSPACE`` on the live path).
+post-run scripts, analyses, outcome sync). These orchestrators are called
+directly by the FastAPI study-run routes (and the tests import them from here);
+``server.py`` no longer has the ``_post_study_run_*_for_test`` functions.
 
 None of these functions import ``server``. They reuse the already-extracted lib
 engine pieces — ``composite_subprocess`` (E1), ``study_run_state`` (E2),
@@ -17,7 +15,7 @@ engine pieces — ``composite_subprocess`` (E1), ``study_run_state`` (E2),
 ``lifecycle_mutations``, ``investigations``, ``study_crud_mutations``,
 ``composite_runs``, ``ensemble_config``, ``spec_migration``). The workspace root
 is threaded explicitly as ``ws_root`` (replacing the server ``WORKSPACE`` global)
-so the module stays importable standalone and flip-ready.
+so the module stays importable standalone.
 
 Functions
 ---------
@@ -218,8 +216,7 @@ def _run_post_run_flush(ws_root, study_dir, spec, spec_id, run_id, full_params,
     if run_id:
         try:
             from pathlib import Path
-            from vivarium_workbench.lib.workspace_paths import WorkspacePaths
-            run_dir = WorkspacePaths.load(ws_root).pbg / "runs" / run_id
+            from vivarium_workbench.lib.run_viz import write_run_viz
             viz_html: dict[str, str] = {}
             # 1. Static image visualizations, resolved from the study spec.
             for v in (spec.get("visualizations") or []):
@@ -264,10 +261,21 @@ def _run_post_run_flush(ws_root, study_dir, spec, spec_id, run_id, full_params,
                     continue
                 if "Failed to render" not in html:
                     viz_html[key] = html
-            if viz_html:
-                run_dir.mkdir(parents=True, exist_ok=True)
-                (run_dir / "viz.json").write_text(
-                    json.dumps(viz_html, default=str), encoding="utf-8")
+            # 3. Inline Visualization-STEP HTML the run itself captured
+            #    (render_results in the child subprocess) — e.g. a composite's
+            #    embedded spatial-snapshot viz (viva-munk MultibodyVizStep, a
+            #    tyssue/CPM snapshot step). These aren't declared visualizations[],
+            #    so the loops above miss them; merge them so they reach viz.json →
+            #    the study's native gallery. render_results yields a {'html': ...}
+            #    payload, so pull the HTML string out.
+            for key, payload in (response.get("viz_html") or {}).items():
+                html = payload.get("html") if isinstance(payload, dict) else payload
+                if (isinstance(html, str) and html.strip()
+                        and "Failed to render" not in html and key not in viz_html):
+                    viz_html[key] = html
+            # Single framework-aligned write path (shared with the canonical
+            # sims/run.py runners) — see lib/run_viz.write_run_viz.
+            write_run_viz(ws_root, run_id, viz_html)
         except Exception:  # noqa: BLE001 — artifact mirror is best-effort
             pass
     # post_run_scripts: study-yaml-declared scripts to invoke after the

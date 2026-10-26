@@ -5,6 +5,9 @@ JS = (ROOT / "vivarium_workbench/static/study-detail.js").read_text()
 
 
 def test_merged_panels_exist_and_old_gone():
+    # 6-tab study layout: Simulations stays a panel; Visualizations is its OWN
+    # panel again (the figures moved out of Overview). The older split wrappers
+    # (plural / runs / observables) stay gone.
     assert 'id="panel-simulate"' in HTML and 'data-kind="simulate"' in HTML
     assert 'id="panel-visualize"' in HTML and 'data-kind="visualize"' in HTML
     for old in ['id="panel-simulations"', 'id="panel-runs"', 'id="panel-observables"', 'id="panel-visualizations"']:
@@ -12,12 +15,13 @@ def test_merged_panels_exist_and_old_gone():
 
 
 def test_single_member_buttons():
-    # Post pillar/member-indirection removal (Fable A #6): there is exactly
-    # one `.study-pillar` button per kind — no subnav member buttons left.
+    # 6-tab study layout: exactly one `.study-pillar` button each for simulate and
+    # visualize (Visualizations is a real pillar again).
     import re
-    for p in ("simulate", "visualize"):
-        btns = re.findall(r'<button class="study-pillar"[^>]*data-kind="%s"[^>]*>' % p, HTML)
-        assert len(btns) == 1, f"{p}: expected 1 pillar button, got {len(btns)}"
+    btns = re.findall(r'<button class="study-pillar[^"]*" data-kind="simulate"[^>]*>', HTML)
+    assert len(btns) == 1, f"simulate: expected 1 pillar button, got {len(btns)}"
+    vbtns = re.findall(r'<button class="study-pillar[^"]*" data-kind="visualize"[^>]*>', HTML)
+    assert len(vbtns) == 1, f"visualize: expected 1 pillar button, got {len(vbtns)}"
     for old in ["_setStudyTab('simulations')", "_setStudyTab('observables')"]:
         assert old not in HTML
 
@@ -29,28 +33,33 @@ def _panel(idattr):
 
 
 def test_inner_hooks_preserved():
-    # Readouts split out to their own tab; charts stay on Visualizations.
-    readouts = _panel('id="panel-readouts"')
-    assert 'readouts-table' in readouts
-    viz = _panel('id="panel-visualize"')
-    assert 'viz-charts-panel' in viz
+    # 6-tab study layout: readouts fold into Model (compose); the charts +
+    # native gallery live in the Visualizations panel; the runs table stays in
+    # Simulations.
+    compose = _panel('id="panel-compose"')
+    assert 'readouts-table' in compose
+    visualize = _panel('id="panel-visualize"')
+    assert 'viz-charts-panel' in visualize
     sim = _panel('id="panel-simulate"')
-    assert 'panel-runs' not in HTML  # wrapper gone; runs render via the Sim-DB table:
+    assert 'id="panel-runs"' not in HTML  # wrapper gone; runs render via the Sim-DB table:
     assert 'study-sim-table' in sim
 
 
 def test_other_panels_untouched():
-    for k in ["overview", "compose", "tests", "conclusions"]:
+    for k in ["overview", "compose", "audit", "conclusions"]:
         assert f'id="panel-{k}"' in HTML
 
 
 def test_readouts_and_visualize_load_their_own_content():
-    # Readouts tab loads the readouts table; Visualizations loads the charts.
+    # 6-tab study layout: the Model tab loads the readouts table; the
+    # Visualizations tab loads the figure charts/native gallery (opened via its
+    # own pillar). The per-kind dispatch branches for the folded tabs are gone.
     i = JS.index("function _setStudyTab")
-    block = JS[i:i + 800]
-    assert "kind === 'readouts'" in block and "_loadReadouts()" in block
+    block = JS[i:i + 1200]
+    assert "kind === 'compose'" in block and "_loadReadouts()" in block
     assert "kind === 'visualize'" in block and "_loadCharts('viz-charts-panel')" in block
-    # old single-kind loaders gone
+    # old folded single-kind loaders gone
+    assert "kind === 'readouts'" not in JS
     assert "kind === 'visualizations'" not in JS
     assert "kind === 'observables'" not in JS
 
@@ -86,7 +95,7 @@ def test_native_gallery_card_uses_figure_card_and_conditional_run_link():
 
 def test_chart_card_uses_figure_card_not_chart_card_box():
     i = JS.index("function _renderChartCard")
-    block = JS[i:i + 1800]
+    block = JS[i:JS.index("\n  function ", i + 10)]  # the full _renderChartCard fn
     assert '"figure-card"' in block
     assert 'class="chart-card"' not in block
     assert 'figure-caption-row' in block and 'figure-source-chip' in block
@@ -117,7 +126,7 @@ def test_loadcharts_wires_figure_run_links():
 
 def test_chart_card_renders_iframe_for_declared_interactive_figure():
     i = JS.index("function _renderChartCard")
-    block = JS[i:i + 1800]
+    block = JS[i:JS.index("\n  function ", i + 10)]  # the full _renderChartCard fn
     # A declared interactive figure renders as an iframe by EITHER c.iframe_url
     # (workspace-served, live dashboard) OR c.srcdoc (self-contained + inlined
     # Plotly, static publish snapshot — publish._inline_declared_iframe_figures).
@@ -137,7 +146,32 @@ def test_chart_card_renders_iframe_for_declared_interactive_figure():
 
 def test_chart_card_static_image_path_unchanged():
     i = JS.index("function _renderChartCard")
-    block = JS[i:i + 1800]
+    block = JS[i:JS.index("\n  function ", i + 10)]  # the full _renderChartCard fn
     # The img branch (PNG/GIF) is still reachable and unconditioned on
     # iframe_url — a static image record still renders <img>, not an iframe.
     assert "'<img class=\"chart-img figure-media\"" in block
+
+
+DS_JS = (ROOT / "vivarium_workbench/static/data-source.js").read_text()
+
+
+def test_native_gallery_fetch_goes_through_datasource_for_snapshot():
+    # Regression: the Visualizations-tab native gallery (and the Overview key
+    # figure) must resolve their URL through DataSource.nativeGalleryUrl(), not a
+    # raw "/api/study-native-gallery/<slug>" fetch. In a published snapshot the
+    # live route is absent and the panels live at <base>/api/study-native-gallery/
+    # <slug>.json — a raw .json-less fetch 404s and the tab shows "No figures yet."
+    # despite published panels (what this guards against).
+    assert "'/api/study-native-gallery/' + encodeURIComponent" not in JS, \
+        "native gallery is fetched raw; route it through DataSource.nativeGalleryUrl()"
+    assert JS.count("DataSource.nativeGalleryUrl(") >= 2, \
+        "both _loadNativeGallery and _loadOverviewKeyFigure must use nativeGalleryUrl()"
+
+    # DataSource exposes the helper, and it appends .json (+ base path) in
+    # snapshot mode — byte-parity with publish.py's api/study-native-gallery/.
+    assert "nativeGalleryUrl:" in DS_JS, "DataSource must export nativeGalleryUrl"
+    i = DS_JS.index("function _nativeGalleryUrl")
+    block = DS_JS[i:i + 400]
+    assert '"snapshot"' in block and '+ ".json"' in block, \
+        "nativeGalleryUrl must map to the baked .json in snapshot mode"
+    assert "_base() +" in block, "nativeGalleryUrl must honour the snapshot base path"

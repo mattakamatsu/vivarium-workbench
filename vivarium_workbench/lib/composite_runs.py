@@ -12,6 +12,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 from vivarium_workbench.lib import run_log
@@ -132,29 +133,42 @@ def connect(db_file: str | Path) -> sqlite3.Connection:
 def run_with_division(composite, steps: int, chunk: int = 100) -> int:
     """Run ``composite`` up to ``steps`` ticks, stopping cleanly at division.
 
-    v2ecoli single-cell composites signal cell division in one of two ways:
-    ``composite.run()`` raises, or ``agents['0']`` is removed from the state.
-    The dashboard runs each study as a single generation, so either signal
-    means the cell cycle finished — we stop and let the caller gather whatever
-    the emitter captured up to that point.
+    The dashboard runs a single-cell study as one generation. Division is read
+    from the state, the way process-bigraph expresses it: in a composite whose
+    ``agents`` map holds only the parent ``'0'`` at the start, a map update
+    replaces ``'0'`` with daughters (``_remove`` + ``_add``). The run then stops
+    after that chunk, and the caller gathers whatever the emitter captured.
+    Every other composite runs all ``steps`` ticks, including a colony of
+    several agents and a parent that is removed without daughters.
 
-    Running ``steps`` in one ``composite.run(steps)`` call (the old behaviour)
-    instead crashed the whole run at division, so any run length that crossed
-    the division point failed with a 502. Mirrors the chunked, division-aware
-    loop in ``scripts/run_default_baseline.py``. Returns ticks actually run.
+    An exception from ``composite.run()`` always propagates, so the run is
+    recorded as failed (#1292). A raise is never read as division: it cannot
+    be told apart from a process's own failure.
+
+    ``run(n)`` cannot stop part-way, so the chunk in which the cell divides
+    runs to its end on the daughters, and its ticks are counted. Returns ticks
+    actually run.
     """
     steps = int(steps)
+
+    def _agent_ids():
+        # only an agents map has agent ids; a spatial or particle simulator may
+        # keep a top-level ``agents`` list or array, which never divides here
+        agents = (getattr(composite, "state", None) or {}).get("agents")
+        if not isinstance(agents, Mapping):
+            return set()
+        return {k for k in agents if not str(k).startswith("_")}
+
+    single_cell = _agent_ids() == {"0"}
     done = 0
     while done < steps:
         n = min(chunk, steps - done)
-        try:
-            composite.run(n)
-        except Exception:
-            break  # division — composite raised
+        composite.run(n)
         done += n
-        agents = (getattr(composite, "state", None) or {}).get("agents") or {}
-        if agents.get("0") is None:
-            break  # division — parent agent removed
+        if single_cell:
+            ids = _agent_ids()
+            if "0" not in ids and ids:
+                break  # division: the parent was replaced by daughters
     return done
 
 
@@ -778,6 +792,26 @@ def query_run(conn: sqlite3.Connection, *, run_id: str,
     return out
 
 
+def count_run_history_rows(conn: sqlite3.Connection, *, run_id: str) -> int:
+    """Number of ``history`` rows recorded for one run (0 if none).
+
+    Cheap ``COUNT(*)`` over the SQLiteEmitter ``history`` table. Returns 0 when
+    the table doesn't exist (no SQLiteEmitter ever wrote to this DB — e.g. a
+    zarr/parquet run) or when the run has no rows. Used to detect a silently
+    truncated run (#1275): a child that reported success but whose recorded
+    history is far shorter than the ticks it claims to have run.
+    """
+    has_history = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='history'"
+    ).fetchone()
+    if not has_history:
+        return 0
+    row = conn.execute(
+        "SELECT COUNT(*) FROM history WHERE simulation_id=?", (run_id,)
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
 def query_run_state(conn: sqlite3.Connection, *, run_id: str,
                     step: int) -> dict | None:
     """Return the single state dict at one step, or None if missing."""
@@ -889,8 +923,24 @@ def inject_sqlite_emitter(state: dict, *, run_id: str,
     # never re-fires — `trigger_steps` has nothing to match against. When
     # the scan above found no spec emitter to mirror, fall back to
     # wiring `global_time` so every Process apply re-enqueues us.
-    if not inputs:
-        inputs = {"global_time": ["global_time"]}
+    #
+    # Whatever emitter is mirrored (a composite's own, the declared-path
+    # user_emitter, or none), also emit `global_time` itself: the emitter fills
+    # the history.global_time column from the emitted `global_time`, and a
+    # mirrored emitter that doesn't wire it (most composites' own emitters, the
+    # declared-path user_emitter) left that column NULL. The key is always
+    # wired to the composite's global_time. A mirrored emitter that wires some
+    # other store to the top-level key `global_time` (e.g. a composite's own
+    # emitter) keeps being recorded, under its dotted path, instead of standing
+    # in for the time. (The declared-path builders record nested keys, so a
+    # `global/time` store nests under `global.time` and never collides here.)
+    wire = inputs.get("global_time")
+    if wire is not None and list(wire) != ["global_time"]:
+        renamed = ".".join(str(step) for step in wire)
+        inputs[renamed] = inputs.pop("global_time")
+        emit_schema[renamed] = emit_schema.pop("global_time", "node")
+    emit_schema["global_time"] = "node"
+    inputs["global_time"] = ["global_time"]
 
     new_state = dict(state)
     new_state["sqlite_emitter"] = {
@@ -937,13 +987,11 @@ def inject_declared_emitter(state: dict, *, spec_id: str, run_id: str,
     interface than this task's tuple return.
     """
     try:
-        from process_bigraph.composite_generator import (
-            _REGISTRY, discover_generators, install_default_emitters)
+        from process_bigraph.composite_generator import install_default_emitters
+        from vivarium_workbench.lib.composite_lookup import resolve_generator_entry
     except Exception:
         return state, None
-    if not _REGISTRY:
-        discover_generators()
-    entry = _REGISTRY.get(spec_id)
+    entry = resolve_generator_entry(spec_id)
     if entry is None:
         return state, None
     # install_default_emitters returns state unchanged (no "emitter" key)
@@ -963,6 +1011,52 @@ def inject_declared_emitter(state: dict, *, spec_id: str, run_id: str,
     return new_state, kind
 
 
+def _nested_emit_from_paths(
+    path_specs: list[tuple[list[str], str]],
+) -> tuple[dict, dict]:
+    """Build a NESTED ``(emit_schema, inputs)`` pair mirroring each path's
+    store hierarchy — the record shape the dotted readers understand
+    (``Run.observable`` / ``json_extract('$.<dotted>')`` /
+    ``comparative_viz`` / ``study_charts``).
+
+    ``path_specs`` is an iterable of ``(path_parts, leaf_type)``: a store path
+    split into components, plus the bigraph schema type to record its leaf as
+    (``"node"`` for a scalar store, ``"tree[node]"`` for a place-graph subtree
+    emitted whole). Nesting mirrors the wire structure so e.g. ``stores/x``
+    records under ``{"stores": {"x": <value>}}`` — addressable as the declared
+    readout ``stores.x`` — never a flat ``stores_x`` key that the dotted
+    readers can't navigate (#1301). Both declared-path emitter builders route
+    through here so they record identical keys for identical readouts.
+
+    A degenerate empty path (the whole-root blob) keeps the historical
+    ``"root"`` top-level key wired to ``[]``.
+    """
+    emit_schema: dict = {}
+    inputs: dict = {}
+    for path_parts, leaf_type in path_specs:
+        if not path_parts:
+            emit_schema["root"] = leaf_type
+            inputs["root"] = []
+            continue
+        schema_node = emit_schema
+        wire_node = inputs
+        for p in path_parts[:-1]:
+            nxt = schema_node.get(p)
+            if not isinstance(nxt, dict):
+                nxt = {}
+                schema_node[p] = nxt
+            schema_node = nxt
+            wnxt = wire_node.get(p)
+            if not isinstance(wnxt, dict):
+                wnxt = {}
+                wire_node[p] = wnxt
+            wire_node = wnxt
+        leaf = path_parts[-1]
+        schema_node[leaf] = leaf_type
+        wire_node[leaf] = list(path_parts)
+    return emit_schema, inputs
+
+
 def inject_emitter_for_paths(state: dict, explicit_paths: list[str]) -> dict:
     """Inject a RAMEmitter step that captures the user-selected store paths.
 
@@ -972,6 +1066,13 @@ def inject_emitter_for_paths(state: dict, explicit_paths: list[str]) -> dict:
     leaf-ish store node (anything that isn't a dict with
     ``_type='process'`` or ``_type='step'``). The resulting set is used to
     build the emitter's ``config.emit`` schema and ``inputs`` wiring.
+
+    The emit schema / inputs are NESTED (mirroring the store hierarchy), the
+    same shape :func:`inject_emitter_for_declared_paths` produces — so both
+    builders record the same keys for the same readouts and the dotted readers
+    (``Run.observable``, ``json_extract``) resolve either path's history
+    identically (#1301). A single-leaf topology subtree is still recorded whole
+    with its ``tree[node]`` type.
 
     The injected emitter is named ``user_emitter``; idempotent on re-call —
     a second call with the same path set is a no-op.
@@ -994,19 +1095,16 @@ def inject_emitter_for_paths(state: dict, explicit_paths: list[str]) -> dict:
             node = node.get(p)
         return node
 
-    emit_schema: dict = {}
-    inputs: dict = {}
-    for path_parts in sorted(leaves, key=lambda p: tuple(p)):
-        # Slug-safe port name from the path
-        key = "_".join(path_parts) if path_parts else "root"
-        # A place-graph subtree keeps its tree[node] type so the emitter
-        # tree_copies the WHOLE structure each tick (topology preserved for a
-        # stepping viewer). Everything else uses process-bigraph's permissive
-        # "node" leaf type (see emitter.anyize_paths); "any" trips a
-        # bigraph-schema bug in append_link_path that assumes a dict schema.
-        node = _resolve(path_parts)
-        emit_schema[key] = "tree[node]" if _is_node_tree(node) else "node"
-        inputs[key] = list(path_parts)
+    # A place-graph subtree keeps its tree[node] type so the emitter
+    # tree_copies the WHOLE structure each tick (topology preserved for a
+    # stepping viewer). Everything else uses process-bigraph's permissive
+    # "node" leaf type (see emitter.anyize_paths); "any" trips a
+    # bigraph-schema bug in append_link_path that assumes a dict schema.
+    specs = [
+        (path_parts, "tree[node]" if _is_node_tree(_resolve(path_parts)) else "node")
+        for path_parts in sorted(leaves, key=lambda p: tuple(p))
+    ]
+    emit_schema, inputs = _nested_emit_from_paths(specs)
 
     new_state = dict(state)
     new_state["user_emitter"] = {
@@ -1233,27 +1331,17 @@ def inject_emitter_for_declared_paths(state: dict,
     if "global_time" not in paths:
         paths.append("global_time")
 
-    wires: dict = {}
-    for raw in paths:
-        parts = [p for p in raw.split("/") if p]
-        if not parts:
-            continue
-        node = wires
-        for p in parts[:-1]:
-            existing = node.get(p)
-            if not isinstance(existing, dict):
-                existing = {}
-                node[p] = existing
-            node = existing
-        node[parts[-1]] = list(parts)
+    # Route through the same nested builder as inject_emitter_for_paths so the
+    # two record identical keys for identical readouts (#1301). Every declared
+    # leaf is a scalar "node"; empty components are dropped.
+    specs = [
+        ([p for p in raw.split("/") if p], "node")
+        for raw in paths
+    ]
+    specs = [(parts, t) for parts, t in specs if parts]
+    emit_schema, wires = _nested_emit_from_paths(specs)
     if not wires:
         return state
-
-    def _to_schema(node):
-        if isinstance(node, dict):
-            return {k: _to_schema(v) for k, v in node.items()}
-        return "node"
-    emit_schema = _to_schema(wires)
 
     new_state = dict(state)
     existing = state.get("user_emitter")

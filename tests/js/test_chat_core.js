@@ -369,23 +369,57 @@ const C = require('../../vivarium_workbench/static/chat-core.js');
 
 // ── docking: which zone is the pointer over; sizes stay usable ──
 {
-  assert.deepStrictEqual(C.DOCKS, ['left', 'right', 'bottom']);
-  assert(C.validDock('left') && C.validDock('bottom') && !C.validDock('top') && !C.validDock(undefined));
+  assert.deepStrictEqual(C.DOCKS, ['left', 'right', 'bottom', 'top']);
+  assert(C.validDock('left') && C.validDock('bottom') && C.validDock('top') && !C.validDock(undefined));
   const W = 1000, H = 800;
   assert.strictEqual(C.dropZone(50, 300, W, H), 'left');
   assert.strictEqual(C.dropZone(950, 300, W, H), 'right');
   assert.strictEqual(C.dropZone(500, 700, W, H), 'bottom');
   assert.strictEqual(C.dropZone(50, 700, W, H), 'bottom', 'the bottom band wins over the corners');
+  assert.strictEqual(C.dropZone(500, 60, W, H), 'top', 'the top band (y < 20%)');
+  assert.strictEqual(C.dropZone(50, 60, W, H), 'top', 'the top band wins over the corners');
   assert.strictEqual(C.dropZone(500, 300, W, H), null, 'the middle cancels');
   assert.strictEqual(C.dropZone(-1, 10, W, H), null); assert.strictEqual(C.dropZone(10, 10, 0, 0), null);
-  assert.strictEqual(C.clampDock('left', 100, 1400, 900), 340);
+  assert.strictEqual(C.clampDock('left', 100, 1400, 900), 100, 'docked panels may shrink near the collapse threshold (min ~80)');
   assert.strictEqual(C.clampDock('right', 5000, 1400, 900), 720);
   assert.strictEqual(C.clampDock('left', 600, 800, 900), 480, 'never more than 60% of a narrow window');
   assert.strictEqual(C.clampDock('left', 440, 400, 800), 240, 'a phone-width window still leaves room for the content');
-  assert.strictEqual(C.clampDock('left', 100, 1400, 900), 340);
-  assert.strictEqual(C.clampDock('bottom', 50, 1400, 900), 160);
+  assert.strictEqual(C.clampDock('left', 50, 1400, 900), 80, 'clamps up to the ~80px floor');
+  assert.strictEqual(C.clampDock('bottom', 50, 1400, 900), 110);
   assert.strictEqual(C.clampDock('bottom', 9999, 1400, 900), 630, 'at most 70% of the height');
-  assert.strictEqual(C.clampDock('bottom', 'junk', 1400, 900), 160);
+  assert.strictEqual(C.clampDock('bottom', 'junk', 1400, 900), 110);
+  assert.strictEqual(C.clampDock('top', 9999, 1400, 900), 630, 'top is height-sized like bottom');
+  assert.strictEqual(C.clampDock('top', 50, 1400, 900), 110);
+
+  // dropTarget — over a panel's main-axis area = stack (insert), cross edges = new lane (split), empty band = edge dock.
+  var panelsR = [{ key: 'chat', side: 'right', left: 1100, top: 100, right: 1400, bottom: 800 }];
+  assert.deepStrictEqual(C.dropTarget(1250, 450, W, H, panelsR), { kind: 'insert', side: 'right', relKey: 'chat', after: true },
+    'center of a right-docked panel → stack (insert), not swap');
+  assert.deepStrictEqual(C.dropTarget(1250, 150, W, H, panelsR), { kind: 'insert', side: 'right', relKey: 'chat', after: false },
+    'top of a right panel → insert before');
+  assert.deepStrictEqual(C.dropTarget(1250, 750, W, H, panelsR), { kind: 'insert', side: 'right', relKey: 'chat', after: true },
+    'bottom of a right panel → insert after');
+  assert.deepStrictEqual(C.dropTarget(50, 300, W, H, panelsR), { kind: 'edge', side: 'left' },
+    'empty left band → edge dock');
+  assert.strictEqual(C.dropTarget(500, 300, W, H, panelsR), null, 'dead middle → no target');
+  assert.strictEqual(C.dropTarget(500, 300, W, H, []), null, 'no panels + middle → null');
+
+  // split — cross-axis edge of a docked panel → a NEW LANE (column on left/right).
+  // panelsR[chat] spans x 1100..1400 (w 300): left strip x<1166, right strip x>1334.
+  assert.deepStrictEqual(C.dropTarget(1130, 450, W, H, panelsR), { kind: 'split', side: 'right', relKey: 'chat', after: false },
+    'left edge of a right panel → new column before');
+  assert.deepStrictEqual(C.dropTarget(1370, 450, W, H, panelsR), { kind: 'split', side: 'right', relKey: 'chat', after: true },
+    'right edge of a right panel → new column after');
+  assert.deepStrictEqual(C.dropTarget(1250, 450, W, H, panelsR), { kind: 'insert', side: 'right', relKey: 'chat', after: true },
+    'center is a stack insert, not split');
+  // On a bottom band the cross axis is Y → split makes a new ROW (above/below).
+  var panelsB = [{ key: 'term', side: 'bottom', left: 0, top: 700, right: 1400, bottom: 900 }];   // h 200: top strip y<744, bottom strip y>856
+  assert.deepStrictEqual(C.dropTarget(700, 720, W, H, panelsB), { kind: 'split', side: 'bottom', relKey: 'term', after: false },
+    'top edge of a bottom band → new row before');
+  assert.deepStrictEqual(C.dropTarget(700, 880, W, H, panelsB), { kind: 'split', side: 'bottom', relKey: 'term', after: true },
+    'bottom edge of a bottom band → new row after');
+  assert.deepStrictEqual(C.dropTarget(100, 800, W, H, panelsB), { kind: 'insert', side: 'bottom', relKey: 'term', after: false },
+    'left end of a bottom band (center Y) → insert before in the lane');
 }
 
 console.log('test_chat_core: all passed');
@@ -531,3 +565,56 @@ console.log('chat-core hidden set: ok');
   assert.deepStrictEqual(C.parseQualified('claude-code/sonnet', null), { provider: 'claude-code', model: 'sonnet' });
 }
 console.log('chat-core Claude Code menu entry: ok');
+
+// ── a command (or trust) card is never approved in bulk; Deny all still covers it ──
+{
+  const st = C.newState(); C.startUserTurn(st, 'inspect');
+  const cmd = { effect: { kind: 'command', command_line: ['/bin/ls', '-la'], cwd: '/ws' } };
+  const trust = { effect: { kind: 'trust', workspace: '/ws' } };
+  [['a', {}], ['b', cmd], ['c', trust], ['d', {}]].forEach(([id, md]) => {
+    C.applyFrame(st, { type: 'tool-call', tool_call_id: id, tool_name: 't', args: {} });
+    C.applyFrame(st, { type: 'approval-required', tool_call_id: id, tool_name: 't', args: {}, metadata: md });
+  });
+  C.applyFrame(st, { type: 'done', pending_approval: true, messages: [{ m: 1 }] });
+  assert.strictEqual(C.needsOwnClick(st, 'b'), true);
+  assert.strictEqual(C.needsOwnClick(st, 'c'), true);
+  assert.strictEqual(C.needsOwnClick(st, 'a'), false);
+  assert.strictEqual(C.decideAll(st, true), false, 'commands remain, so the turn cannot resume yet');
+  assert.deepStrictEqual(st.decisions, { a: true, d: true });
+  assert.deepStrictEqual(st.pending.slice().sort(), ['b', 'c'], 'the command and trust cards stay pending');
+  C.decide(st, 'b', true);                     // the user clicks the command card itself
+  assert.strictEqual(st.decisions.b, true);
+  assert.strictEqual(C.decideAll(st, false, 'no'), true, 'Deny all covers a card that needs its own click');
+  assert.deepStrictEqual(st.decisions.c, { denied: 'no' });
+}
+
+// ── a command line with invisible or direction-changing characters is shown as \uXXXX ──
+{
+  const st = C.newState(); C.startUserTurn(st, 'x');
+  C.applyFrame(st, { type: 'tool-call', tool_call_id: 'k', tool_name: 't', args: {} });
+  C.applyFrame(st, { type: 'approval-required', tool_call_id: 'k', tool_name: 't', args: {},
+    metadata: { effect: { kind: 'command', command_line: ['/bin/cat', 'a‮txt.exe', 'b​c'], cwd: '/ws' } } });
+  const a = C.describeApproval(C.findTool(st, 'k'));
+  assert.deepStrictEqual(a.effect.command_line, ['/bin/cat', 'a\\u202Etxt.exe', 'b\\u200Bc']);
+  assert.strictEqual(a.hidden, true, 'the card warns that invisible characters were found');
+}
+
+// ── "remember for this chat" travels inside the approval, only when asked ──
+{
+  const st = C.newState(); C.startUserTurn(st, 'x');
+  ['p', 'q', 'r'].forEach(id => {
+    C.applyFrame(st, { type: 'tool-call', tool_call_id: id, tool_name: 't', args: {} });
+    C.applyFrame(st, { type: 'approval-required', tool_call_id: id, tool_name: 't', args: {},
+      metadata: { effect: { kind: 'command', remember: id !== 'r', command_line: ['/bin/ls'] } } });
+  });
+  C.applyFrame(st, { type: 'done', pending_approval: true, messages: [{ m: 1 }] });
+  C.decide(st, 'p', true, undefined, true);
+  C.decide(st, 'q', true);
+  C.decide(st, 'r', false, 'no', true);
+  assert.deepStrictEqual(st.decisions.p, { approved: true, remember: true });
+  assert.strictEqual(st.decisions.q, true, 'no checkbox: a plain approval');
+  assert.deepStrictEqual(st.decisions.r, { denied: 'no' }, 'a refusal never carries remember');
+  const body = C.buildResumeRequest(st);
+  assert.deepStrictEqual(body.deferred_results.approvals.p, { approved: true, remember: true });
+  assert.strictEqual(C.describeApproval(C.findTool(st, 'p')).effect.remember, true);
+}

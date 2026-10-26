@@ -214,10 +214,10 @@ see what was swept), run launches, and package installs on the host (they execut
 package code — the approval card shows what will be installed). `GET /api/ai/capabilities`
 lists the excluded set.
 
-**Known product gaps the assistant works around** (pinned as strict `xfail` in
+**Known product gap the assistant works around** (pinned as a strict `xfail` in
 `tests/test_ai_automation.py`, not patched by the chat): `study-create` with a YAML composite
-`source` writes a legacy spec that later steps cannot extend, and the in-process `study-run-*`
-routes cannot resolve YAML fixture composites (the detached `composite-test-run` can).
+`source` writes a legacy spec that later steps cannot extend. (The in-process `study-run-*`
+routes resolve YAML composites since #1271.)
 
 ## Claude Code (the `claude-code` provider)
 
@@ -289,6 +289,17 @@ All three modes work: **Manual** (a pure chat, no tools), **Ask** (read-only: Cl
   can be *loaded*, but a shell step it asks for has nowhere to run (verified with a skill that embeds a shell command: it is
   denied). `VIVARIUM_WORKBENCH_CLAUDE_USER_SETTINGS=0` reads none of it — no plugins, skills, hooks or `CLAUDE.md`, only the
   workbench's tools. `lib/ai_skills.py` remains the way the *other* providers get `viva-superpowers` and friends.
+- **Opt-in: load only some plugins (`VIVARIUM_WORKBENCH_CLAUDE_PLUGINS`).** Unset (or `all`) is the default and changes
+  nothing. Set it to `viva-superpowers` (or a comma-separated list, each `name` or `name@marketplace`), or `none`, and the
+  process reads none of your Claude Code settings and loads exactly those plugins: the server asks your own
+  `claude plugin list --json` for each named plugin's install directory and passes it as `--plugin-dir`. A name that is
+  not an installed, enabled plugin makes the chat fail with a clear message rather than being dropped. Because user
+  settings are not read, this also leaves out everything else in them: your own `~/.claude/skills`, `~/.claude/CLAUDE.md`
+  and settings-defined hooks (which is where most of the first-turn tokens are on a machine with many personal skills).
+  Measured on one machine (haiku, trivial prompt, empty tool server; `claude` 2.1.289): default 8.5k first-turn tokens,
+  `viva-superpowers` only 4.8k, nothing 3.2k. Disabling plugins through `--settings` `enabledPlugins` was measured too and
+  saved almost nothing, since personal skills stay loaded. Only the Claude Code provider is affected; the other providers'
+  `viva-superpowers` skills (`lib/ai_skills.py`) are untouched.
 - **Cost.** Measured first-turn tokens on the same prompt (sonnet; real CLI): a normal Claude Code session ≈ 35k, Ask mode
   with plugins off ≈ 1.9k, Ask mode with the user's plugins on ≈ 19k (the difference is the plugins' skill lists and
   start-up context). Each chat then keeps one cached process (below), so later turns do not re-pay it.
@@ -398,12 +409,25 @@ The transcript is also kept, in plaintext, in this browser's `localStorage` on a
 - **Residual**: the hosted `base_url` check resolves DNS once (a rebinding race is
   theoretically possible; redirects are not followed by the SDK); approved
   operations that are themselves powerful (starting runs — read-only servers keep
-  those) remain reachable with approval; there is no cumulative per-session token
-  cap (each turn is limited to 100 model requests / 150 tool calls, prompt ≤ 20k chars).
+  those) remain reachable with approval; the audit log (`.pbg/ai-actions.jsonl`) is append-only with no size limit
+  (rotating it would drop the approval claims that refuse replays).
+- **Limits on a shared server** (`lib/chat_limits.py`, on by default only where credentials live in memory, i.e. not
+  on a private loopback server): at most **4 chat turns run at once** in the process (a fifth gets HTTP 429 before
+  anything streams), and one session id may use **500,000 model tokens** (enforced inside each run by pydantic-ai's
+  `total_tokens_limit`, and charged from what the model's responses report, so a run the limit stops is still
+  counted). Credentials and selections kept in memory are forgotten after **24 hours idle** and beyond the **1000
+  most recently used sessions**. Override with `VIVARIUM_WORKBENCH_CHAT_MAX_TURNS`, `…_CHAT_SESSION_TOKENS`,
+  `…_CHAT_STORE_MAX`, `…_CHAT_STORE_TTL_S` (`0` = no limit; set on a private server to turn them on). The session id
+  is a routing key the client chooses, not a login: the token budget bounds an ordinary client, not one that rotates
+  its id, and on a server that does not lend its own keys (the default) the tokens are the visitor's own. Known
+  limits: a client that rotates its id through 1000 values can push other visitors' saved keys out of memory (they
+  enter them again); the budget is checked when a turn starts and charged when it ends, so turns of one session
+  running at the same time can overshoot it by up to the turn limit times the budget; a response cut off by a
+  disconnect is not charged. Each turn is also limited to 100 model requests / 150 tool calls, prompt ≤ 300k chars.
 
 ## Files
 
-`lib/ai_auth.py`, `lib/ai_views.py`, `lib/ai_tools.py`, `lib/ai_chat.py`, `lib/claude_cli.py` + `lib/ai_claude_code.py` + `lib/claude_mcp.py`
+`lib/ai_auth.py`, `lib/ai_views.py`, `lib/ai_tools.py`, `lib/ai_chat.py`, `lib/chat_limits.py`, `lib/claude_cli.py` + `lib/ai_claude_code.py` + `lib/claude_mcp.py`
 (the Claude Code provider), `static/chat-core.js` (DOM-free logic, unit-tested under node), `static/chat.js` (the panel),
 `static/ai-models.js` (marimo's model registry, generated by `scripts/gen_ai_models.py`),
 `static/chat.css`, `static/ai-login.js` (the settings sheet). Tests: `tests/test_ai_auth.py`,
@@ -422,3 +446,59 @@ card) on `<html>`, which the maximized composite card, the embedded study iframe
 (default `left`), `viv.ai.w` (left/right width, 340–720 px), `viv.ai.h` (bottom height, ≥160 px
 and ≤70% of the window), `viv.ai.open`. Dragging is pointer-based with a 6 px threshold (a click
 still toggles the panel) and drop zones on the edges; Esc or a release in the middle cancels.
+
+## Running commands (Claude Code provider, opt-in)
+
+VivaChat can ask to run a **read-only inspection command** on the machine running the workbench (`ls`, `cat`, `grep`,
+`find`, read-only `git`, ...), after you approve that exact command on a card. It is **off by default**:
+
+```bash
+uv run vivarium-workbench serve --workspace . --enable-run-command     # or VIVARIUM_WORKBENCH_ENABLE_RUN_COMMAND=1
+```
+
+Without the switch the model never sees the tools (`--disallowedTools`) and the handlers refuse anyway. A hosted pod
+must never be started with it. **There is no OS sandbox:** an approved command runs as you and can read whatever you
+can. The card, the allow-list and the checks below shrink what there is to approve; they do not contain a command.
+
+* **Where it exists.** Two MCP tools, `run_command` and `request_workspace_trust`, served only by the token-guarded MCP
+  server of the Claude Code provider (`lib/claude_mcp.py`, `lib/chat_commands.py`). There is **no HTTP route**:
+  approval is enforced by the chat, not by the server, so a plain route would let any local process run commands. Agent
+  mode and a local (loopback) server are required, and every handler re-checks them.
+* **Trust.** Commands are disabled in a workspace until you trust it. `request_workspace_trust` shows its own card (the
+  workspace's real path and what trust allows); only your approval of that card writes the mark, in
+  `~/.config/vivarium-workbench/trusted-workspaces.json` (override the folder with `VIVARIUM_WORKBENCH_CONFIG_DIR`),
+  never inside the workspace, because text in a workspace (files, notes, run results, skills) can try to steer the
+  assistant. Trust is keyed by the workspace's real path: a different repository later cloned to the same path inherits
+  it. See what is trusted with `vivarium-workbench workspace-trust --list` and withdraw trust with
+  `vivarium-workbench workspace-trust --revoke PATH`.
+* **What is allowed** (`lib/run_command.py`): an explicit allow-list of programs and flags, no shell. `ls pwd wc head
+  tail file which cat grep`; `find` with `-name -iname -type -maxdepth -mindepth` only; `git status log diff show
+  branch ls-files rev-parse`, where `git branch` can only list. Anything else, including `python`, `make`, `uv` and
+  `pip`, is refused in this version.
+* **Where it may look.** Every path (working folder, path arguments, approved extra folders) is resolved with `realpath`
+  and must be inside the workspace or an extra folder shown on the card. `.git` and `.pbg` are never path arguments, in
+  any letter case. A **recursive** `grep -r` or `find` skips `.git`, `.pbg` and the secret folders and files instead of
+  being checked argument by argument. Commands naming a secret location (`~/.ssh`, `~/.config`, `~/.aws`, `.env`, git
+  credentials, keys) are refused, and so are extra folders that are system folders, your home folder or a folder above
+  it, or per-user tool state (`~/.claude`, shell history). This is **best effort**: a command can build a path itself.
+* **Git.** It must run in a repository whose work tree **and** git directory are inside the workspace (a workspace
+  under a parent repository, or a `.git` file pointing elsewhere, is refused). It runs with a fixed configuration:
+  no pager, no hooks, fsmonitor off, no external diff or text conversion, and the repository's own attributes switched
+  off (`--attr-source=<empty tree>`, which needs git 2.40 or newer) so a `filter` driver named by `.gitattributes` and
+  the repository's config cannot run. `log`, `diff` and `show` leave tracked secrets (`.env`, keys, ...) out of what they
+  print. A repository is still data from the workspace: this is why a workspace must be trusted first.
+* **How it runs.** Its own process group, closed stdin, a scrubbed environment built from an allow-list (never copied
+  from the server) with a throw-away `HOME`, a 30 s deadline and a 64 KiB per-stream cap; stopped by exact pid.
+* **The card** shows the program and every argument that will actually run (including the ones the runner adds or
+  resolves) as a JSON array, the real working folder, each extra folder, and the limits. Hidden and direction-changing
+  characters are shown as `\uXXXX`. The chat panel's "Approve all" never includes a command or a trust request: each
+  needs its own click. What you approved is validated again just before it runs.
+* **Remembering.** For a fixed set of read-only inspectors only (`ls pwd wc head tail file which`) the card has a
+  "Don't ask again for this exact command in this chat" box. The server decides what may be remembered, the match is
+  exact (program, arguments, real working folder, extra folders), it lives on that chat's Claude process and is gone
+  when the chat ends, and a remembered command is still re-validated, still needs the workspace to be trusted, and is
+  still audited (marked `remembered`).
+* **Audit.** Before a command runs it is recorded in `.pbg/ai-actions.jsonl` and in an append-only copy under
+  `~/.config/vivarium-workbench/command-log/` (outside the workspace, so a command cannot erase it through the
+  workspace); if either cannot be written, or the workspace's audit file or folder is a symbolic link, the command does
+  not run. The copy is not tamper-proof against another process running as you.

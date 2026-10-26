@@ -54,9 +54,20 @@ def server(tmp_path):
     # serve_fastapi writes server-info before uvicorn binds the port, so wait
     # for the app to actually answer /health, not just for the file to exist.
     base_url = f"http://127.0.0.1:{port}"
-    for _ in range(80):
+
+    def _drain(p, t=5):
+        # Never raise TimeoutExpired from draining a (possibly still-terminating)
+        # server — the old timeout=2 flaked on loaded CI runners mid-shutdown.
+        try:
+            return p.communicate(timeout=t)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            return p.communicate()
+
+    # 240 * 0.25s = 60s: cold CI start + generator discovery can exceed the old 20s.
+    for _ in range(240):
         if proc.poll() is not None:
-            out, err = proc.communicate(timeout=2)
+            out, err = _drain(proc)
             pytest.fail(f"server did not start:\n{out.decode()}\n{err.decode()}")
         try:
             with urllib.request.urlopen(base_url + "/health", timeout=2) as r:
@@ -67,8 +78,8 @@ def server(tmp_path):
         time.sleep(0.25)
     else:
         proc.terminate()
-        out, err = proc.communicate(timeout=2)
-        pytest.fail(f"server did not answer /health:\n{out.decode()}\n{err.decode()}")
+        out, err = _drain(proc)
+        pytest.fail(f"server did not answer /health within 60s:\n{out.decode()}\n{err.decode()}")
     yield {"url": base_url, "ws": ws}
     proc.terminate()
     try:
@@ -223,3 +234,40 @@ def test_status_endpoint_404s_for_unknown_run(server):
     base = server["url"]
     status, _ = _get_raw(f"{base}/api/composite-run/no-such-run/status")
     assert status == 404
+
+
+@pytest.mark.timeout(240)
+def test_composite_contract_audit_endpoint_wellformed(server):
+    """GET /api/composite-contract-audit returns a well-formed roll-up for a real
+    composite (status in the enum; wiring block present) and degrades cleanly for
+    an unknown id — never 500s.
+
+    The valid-id path builds the composite's core in a cold env-worker, which can
+    take a while on a loaded CI box (the audit *logic* is covered deterministically
+    by tests/test_composite_audit.py); it gets a generous timeout and skips rather
+    than fails if a cold build is pathologically slow. The unknown-id degrade path
+    builds no core, so it stays a hard assertion."""
+    import urllib.error
+    base = server["url"]
+    spec_id = "pbg_ws_increase_demo.composites.increase-demo"
+    url = f"{base}/api/composite-contract-audit?id={spec_id}"
+    try:
+        with urllib.request.urlopen(url, timeout=180) as r:
+            status, body = r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:  # a real 5xx must fail, not skip
+        status, body = e.code, json.loads(e.read().decode())
+    except (urllib.error.URLError, TimeoutError, socket.timeout) as e:
+        pytest.skip(f"cold composite-core build too slow for this runner: {e!r}")
+    assert status == 200, body
+    assert body.get("status") in (
+        "pass", "fail", "incomplete", "not-declared", "unavailable", "error"), body
+    if body["status"] not in ("unavailable", "error"):
+        assert isinstance(body.get("processes"), list)
+        assert "wiring" in body and body["wiring"]["status"] in ("pass", "warn", "fail")
+
+    # Unknown id degrades, not 500 (no core build — always fast).
+    status, body = _get_raw(
+        f"{base}/api/composite-contract-audit?id=pbg_ws_increase_demo.composites.nope")
+    assert status == 200
+    assert body.get("status") == "unavailable"
+    assert body.get("notice")

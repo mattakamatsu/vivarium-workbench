@@ -2,126 +2,60 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Study: {{ name }}</title>
 <link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/progress-track.css">
+<link rel="stylesheet" href="/responsive.css">
 <!-- Inherit the workbench light/dark theme (this page loads in an iframe;
-     same-origin, so it shares the parent's localStorage 'viv.theme'). -->
+     same-origin, so it shares the parent's localStorage 'viv.theme'; the
+     'storage' event, which the browser fires here when the parent toggles,
+     keeps an already-open page in step). -->
 <script>(function(){try{var t=localStorage.getItem('viv.theme');if(t==='dark'||t==='light')document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
+<script>window.addEventListener('storage',function(e){if(e.key==='viv.theme'&&(e.newValue==='dark'||e.newValue==='light'))document.documentElement.setAttribute('data-theme',e.newValue);});</script>
 </head>
 <body>
 <main class="study-page">
 <header class="study-header">
-  <div style="display:flex; align-items:baseline; gap:12px; justify-content:space-between;">
-  <h1 class="study-title">
-    {% if name_chip %}<span class="study-num-chip" style="font-size:0.5em; font-weight:700; color:#64748b; background:#f1f5f9; padding:3px 9px; border-radius:9999px; vertical-align:middle; margin-right:8px">{{ name_chip }}</span>{% endif %}<span class="study-name" id="study-name" data-slug="{{ name }}" title="{{ name }}">{{ display_name }}</span>
-    {# Task 4: deterministic study kind (biological/computational/theoretical),
-       inferred by lib/study_kind.py and wired into the template context by
-       Task 1. Small pill beside the title, before the phase pill. #}
-    <span class="study-kind-tag study-kind-{{ study.kind }}" data-study-kind="{{ study.kind }}" title="Study kind">{{ study.kind }}</span>
-    {% if study.phase %}
-    <span class="phase-pill phase-{{ study.phase|lower }}" title="Lifecycle: Design → Build → Simulate → Evaluate → Decide">{{ study.phase }}</span>
-    {% endif %}
+  <div style="display:flex; align-items:center; gap:14px; justify-content:space-between;">
+  <div style="display:flex; align-items:center; gap:12px; min-width:0; flex-wrap:wrap">
+  <h1 class="study-title" style="margin:0">
+    {% if name_chip %}<span class="study-num-chip" style="font-size:0.5em; font-weight:700; color:#64748b; background:#f1f5f9; padding:3px 9px; border-radius:9999px; vertical-align:middle; margin-right:8px">{{ name_chip }}</span>{% endif %}<span class="study-name" id="study-name" data-slug="{{ name }}" data-study-kind="{{ study.kind }}" title="{{ name }}">{{ display_name }}</span>
+    {# The old standalone "kind" + "phase" pills were visual noise next to the
+       title (uniform across a computational investigation; the phase just
+       duplicated the gate ladder below). Kind is kept as a data attribute for
+       any consumer; the lifecycle stage is now shown — and highlighted "you are
+       here" — inside the six-gate status row below (gate-current). #}
   </h1>
-  <span class="study-header-actions" style="display:inline-flex; gap:6px; flex-shrink:0;">
-    {# Launch actions only (▶ / ↻). The downloads live where they're used — the
-       ↓ figures button is at the top of the Visualizations tab, and ↓ notebook
-       is in the Model tab; the investigation card carries them too. Keeping the
-       header to the run/reproduce actions declutters it (they need a live
-       backend and are hidden in the snapshot). #}
-    <button type="button" id="study-reproduce" class="btn-mini" title="Replay this study's most recent run's RECORDED manifest verbatim (POST /api/study-reproduce) — ignores any study.yaml edits made since">↻ Reproduce</button>
-    <button type="button" id="study-run-current-spec" class="btn-mini" title="Run this study's CURRENT baseline spec (POST /api/study-run-baseline) as a brand-new run">▶ Run current spec</button>
-    {# item 110: dispatch ANY registered process-bigraph composite_id (e.g. pbg-native's
-       v2ecoli.composites.lineage_ray_batch, item 101/109) to the remote compute backend --
-       independent of this study's own pinned baseline composite. Remote-pinned only, same
-       gate as "Run current spec" (see _dispatchRemoteComposite in study-detail.js). #}
-    <button type="button" id="study-run-composite" class="btn-mini" title="Dispatch a specific process-bigraph composite_id to the remote compute backend (pbg-native multi_node/mbp, or the Nextflow campaign path) — advanced, independent of this study's own pinned baseline">⚙ Dispatch composite</button>
-  </span>
+    {# Two-axis study markers — Progress (● Completed) × Verdict (◆ Supported) —
+       lined up inline with the title (filled by _renderStudyAxisMarkers in
+       study-detail.js) so they don't take a separate row above the content. #}
+    <span id="study-axis-markers" data-slug="{{ name }}" style="display:inline-flex; gap:8px; align-items:center; flex-wrap:wrap"></span>
   </div>
-  <div class="study-status-row" style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:6px;">
-    {# F1: headline pill driven by effective_status() — picks the most-downstream
-       multi-axis field set (gate > evaluation > simulation > implementation > design
-       > expert_review), with legacy `status` as fallback. gate_status keeps its
-       special "gate: X" prefix because it carries the pipeline-gate verdict
-       semantics. #}
-    {% if study.gate_status %}
-    <span class="status-pill gate-status gate-status-{{ study.gate_status }}" title="Pipeline gate verdict (Pass A multi-axis status). Drives downstream unblocking.">gate: {{ study.gate_status }}</span>
-    {% elif study._effective_status %}
-    <span class="status-pill status-{{ study._effective_status }}" title="Headline status derived from the highest-precedence multi-axis field (or legacy `status` as fallback).">{{ study._effective_status }}</span>
-    {% else %}
-    <span class="status-pill status-planned">planned</span>
-    {% endif %}
-
-    {# Spine A3: readiness panel. Populated by study-detail.js from GET
-       /api/report-lint (the deterministic report linter), filtered to this
-       study. Mirrors the param-enforcement banner: surfaced, connected to its
-       source (the linter), labeled code-computed. Empty until populated
-       (AI-free). Repositioned into the status row (Task 4); still just a
-       mount point — Task 5 rewires its populator. #}
-    <div id="readiness-panel" data-slug="{{ name }}"></div>
-
-    {# Fable G2 (§13): "status ▾" is now the six-GATE ladder — Plan / Execution
-       / Evidence / Quality / Decision / Release — relabeling the six status
-       axes per §13's table (`gate_ladder`, built server-side by
-       lib.study_page.build_gate_ladder). Each gate shows its authored state
-       and, where a machine evaluator's value is already attached to the spec
-       (derived_status / computed_gate_verdict — see build_gate_ladder's
-       docstring for exactly which gates have one today), a `◆ computed:`
-       chip + a divergence marker when authored and computed disagree.
-       `implementation_status` maps to no gate in §13's table, so it still
-       renders as a plain (un-gated) axis chip, same as before this task, so
-       no authored data silently disappears from the panel.
-       Hidden entirely when nothing is set anywhere, so legacy v3 studies
-       stay unchanged. #}
-    {% set _ns = namespace(any_set=false) %}
-    {% for _g in gate_ladder %}{% if _g.authored_value or _g.computed_value or _g.viz_gap_reason %}{% set _ns.any_set = true %}{% endif %}{% endfor %}
-    {% if study.implementation_status %}{% set _ns.any_set = true %}{% endif %}
-    {% set _cgv = study.computed_gate_verdict %}
-    {% if _ns.any_set or (_cgv and _cgv.diverges_from_authored) %}
-    <details class="status-detail-panel" aria-label="Six-gate lifecycle status">
-      <summary>
-        <span class="status-stepper-more">status</span>
-        {% if _cgv and _cgv.diverges_from_authored %}
-        <span class="gate-divergence-chip" title="Code-computed verdict (spine study_verdict, not human-authored) disagrees with the authored gate_status." style="display:inline-block;font-size:0.78em;font-weight:700;padding:3px 9px;border-radius:9999px;vertical-align:middle;background:#fffbeb;border:1px solid #f59e0b;color:#92400e">⚠ code: {{ _cgv.result }} · authored: {{ study.gate_status }}</span>
-        {% endif %}
-        <span class="status-stepper">
-          {% for _g in gate_ladder %}
-          <span class="status-step gate-step axis-{{ _g.axis }} gate-state-{{ _g.state }}{% if _g.authored_value or _g.computed_value %} set{% endif %}" title="Gate {{ _g.number }} · {{ _g.name }}">
-            <span class="dot"></span>{{ _g.number }}&nbsp;·&nbsp;{{ _g.name }}{% if _g.authored_value %}<span class="step-val">{{ _g.authored_value }}</span>{% endif %}
-          </span>
-          {% endfor %}
-          {% if study.implementation_status %}
-          <span class="status-step axis-implementation_status set">
-            <span class="dot"></span>Implementation<span class="step-val">{{ study.implementation_status }}</span>
-          </span>
-          {% endif %}
-        </span>
-      </summary>
-      <div class="status-stepper-body">
-        {% for _g in gate_ladder %}
-        <div class="status-detail-row gate-row gate-state-{{ _g.state }}">
-          <span class="status-detail-axis">{{ _g.number }} · {{ _g.name }}</span>
-          <span class="status-chip gate-state-{{ _g.authored_state }}">{{ _g.authored_value or 'not set' }}</span>
-          {% if _g.computed_value %}
-          <span class="gate-computed-chip gate-state-{{ _g.computed_state }}" title="{{ _g.computed_source }}">◆ computed: {{ _g.computed_value }}</span>
-          {% if _g.diverges %}
-          <span class="gate-divergence-chip gate-divergence-chip-inline" title="Code-computed state disagrees with the authored axis.">⚠ diverges from authored</span>
-          {% endif %}
-          {% endif %}
-          {% if _g.viz_gap_reason %}
-          <span class="gate-viz-gap-note" style="font-size:0.86em;color:#92400e">visualization gap: {{ _g.viz_gap_reason }}</span>
-          {% endif %}
-        </div>
-        {% endfor %}
-        {% if study.implementation_status %}
-        <div class="status-detail-row">
-          <span class="status-detail-axis">Implementation</span>
-          <span class="status-chip">{{ study.implementation_status }}</span>
-        </div>
-        {% endif %}
-      </div>
-    </details>
-    {% endif %}
+  <span class="study-header-actions" style="display:inline-flex; gap:6px; flex-shrink:0; align-items:center;">
+    {# Export (figures / notebook) moved OUT of the header into the Overview
+       panel's section toolbar (Phase 4 refinement). The launch actions
+       (↻ Reproduce / ▶ Run current spec / ⚙ Dispatch composite) were moved OUT
+       of the header into the Simulations → Runs subtab (see
+       #sim-run-actions below): they belong with the runs they produce, and they
+       were crowding the top-right corner where the docked investigation graph
+       now parks. The header keeps only the study navigator. #}
+    {# Narrative navigation: jump to the next study along this investigation's
+       leads-to chain. Populated/shown by study-detail.js (_wireNextStudy),
+       which asks the parent investigation view for the next slug; hidden on a
+       terminal study or outside an investigation. #}
+    {# Study navigator: ← prev along the chain, a ⇄ jump menu to any study in
+       the investigation (grouped: this study's parents / what it leads to /
+       all), and next →. Wired by _wireStudyNav; hidden outside an investigation. #}
+    <span id="study-nav" class="study-nav" data-investigation="{{ study.investigation }}" style="display:none">
+      <button type="button" id="study-prev" class="btn-mini study-nav-btn" title="Previous study" aria-label="Previous study">←</button>
+      <span class="study-jump-wrap" style="position:relative;display:inline-flex">
+        <button type="button" id="study-jump-btn" class="btn-mini study-nav-btn" aria-haspopup="true" aria-expanded="false" title="Jump to any study in this investigation">⇄ Studies</button>
+        <div id="study-jump-menu" role="menu" style="display:none;position:absolute;right:0;top:100%;margin-top:4px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,0.14);z-index:70;min-width:240px;max-width:360px;max-height:380px;overflow:auto;padding:4px"></div>
+      </span>
+      <button type="button" id="study-next" class="btn-mini study-nav-btn" title="Next study" aria-label="Next study">→</button>
+    </span>
+  </span>
   </div>
 </header>
 
@@ -163,83 +97,48 @@
 {% if _q %}<p id="study-question-headline" class="study-question-headline"><span class="q-glyph">Q</span> {{ _q }}</p>{% endif %}
 
 <nav class="study-tabs" aria-label="Study sections">
-  {# Fable G1 shipped the act rail as two independent sibling rows
-     (`.act-rail` group labels above an unrelated `.study-pillars` tab row)
-     — with no shared columns the labels never lined up over the tabs they
-     group. ACTRAIL fix (user-selected: "grouped clusters, aligned"): each
-     act's label and its own tabs now live together in ONE `.act-cluster`
-     column (label row on top, tabs row below, same flex column), so
-     alignment is structural instead of hand-tuned spacing. Each act still
-     carries a gate dot. Fable G2: the dot state is wired from `gate_states`
-     (built server-side by lib.study_page.act_gate_states from the six-gate
-     ladder below — see §13.1 "act rail dots show each act's gate state at a
-     glance"). Task E4 removed the Exports/Record cluster (its panel was an
-     empty shell after E1–E3 relocated everything it held) — the rail is now
-     five acts, all with gate dots. #}
-  <div class="act-cluster" data-act="study">
-    <div class="act-header">
-      <span class="act-gate-dot" data-gate="study" data-gate-state="{{ gate_states.study }}"></span>
-      <span class="act-label">The Study</span>
+  {# 5-tab study layout (Phase 1 + mockup refinement): one centered row of
+     icon+label tabs — Overview · Model · Simulations · Audit · Decide. The old
+     per-act group-label headers (THE STUDY / DESIGN / …) and gate dots were
+     dropped (clutter with only five tabs). Removed tabs' content was re-homed
+     into these five (Visualizations→Overview figures; Readouts+Build→Model;
+     Results+Analyses→Simulations subtabs; Tests→Audit). Each button carries a
+     centered inline-SVG icon (20px, stroke=currentColor) above its label, so
+     the glyph colors with the active/inactive state. #}
+  <button class="study-pillar active" data-kind="overview" onclick="_setStudyTab('overview')">
+    <svg class="pillar-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+    <span class="pillar-label">Overview</span>
+  </button>
+  <button class="study-pillar" data-kind="visualize" onclick="_setStudyTab('visualize')">
+    <svg class="pillar-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.8"/><path d="M21 15l-5-5L5 21"/></svg>
+    <span class="pillar-label">Visualizations</span>
+  </button>
+  <button class="study-pillar" data-kind="compose" onclick="_setStudyTab('compose')">
+    <svg class="pillar-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="2.4"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="7" r="2"/><circle cx="17" cy="19" r="2"/><line x1="10.1" y1="10.7" x2="6.4" y2="7.2"/><line x1="14" y1="11.2" x2="17.2" y2="8.4"/><line x1="12.9" y1="13.9" x2="16.1" y2="17.3"/></svg>
+    <span class="pillar-label">Model</span>
+  </button>
+  <button class="study-pillar" data-kind="simulate" onclick="_setStudyTab('simulate')">
+    <svg class="pillar-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M10 8.5l5 3.5-5 3.5z"/></svg>
+    <span class="pillar-label">Simulations</span>
+  </button>
+  <button class="study-pillar" data-kind="audit" onclick="_setStudyTab('audit')">
+    <svg class="pillar-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.2l2.4 2.4 4.6-5"/></svg>
+    <span class="pillar-label">Audit</span>
+  </button>
+  <button class="study-pillar" data-kind="conclusions" onclick="_setStudyTab('conclusions')">
+    <svg class="pillar-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.2"/><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="9" r="2.2"/><path d="M6 8.2v7.6"/><path d="M6 12h6a4 4 0 0 0 4-4V11"/></svg>
+    <span class="pillar-label">{{ "Decide" if _is_v3 else "Conclusions" }}</span>
+  </button>
+  {# Export menu — top-right of the study tab bar (moved out of the Overview
+     panel). Same handlers + outside-click dropdown as before (wired by
+     _wireStudyExportMenu). Styled to match the investigation-level ↓ Export. #}
+  <span class="study-dl study-export-wrap" style="margin-left:auto; align-self:center; position:relative; display:inline-flex">
+    <button type="button" id="study-export-btn" class="btn-mini" aria-haspopup="true" aria-expanded="false" title="Download this study's figures or a runnable notebook">↓ Export ▾</button>
+    <div id="study-export-menu" role="menu" style="display:none;position:absolute;right:0;top:100%;margin-top:4px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,0.14);z-index:70;min-width:200px;padding:4px">
+      <button type="button" id="study-dl-figures" role="menuitem" class="study-jump-item" onclick="window._vivStudyFiguresFromCard(event, '{{ study.name }}')">Download figures</button>
+      <button type="button" id="study-dl-notebook" role="menuitem" class="study-jump-item" onclick="window._vivStudyNotebookFromCard(event, '{{ study.name }}', '{{ study.investigation }}')">Download notebook</button>
     </div>
-    <div class="act-tabs">
-      <button class="study-pillar active" data-kind="overview" onclick="_setStudyTab('overview')">Overview</button>
-    </div>
-  </div>
-  <div class="act-cluster" data-act="design">
-    <div class="act-header">
-      <span class="act-gate-dot" data-gate="design" data-gate-state="{{ gate_states.design }}"></span>
-      <span class="act-label">Design</span>
-    </div>
-    <div class="act-tabs">
-      <button class="study-pillar" data-kind="compose"  onclick="_setStudyTab('compose')">Model</button>
-      <button class="study-pillar" data-kind="readouts" onclick="_setStudyTab('readouts')">Readouts</button>
-      {# Study-spine reorg (spec §1, §3.2): Simulations moves here from
-         Evidence — Design holds everything you author before a run
-         (model, emit plan, the runs themselves). #}
-      <button class="study-pillar" data-kind="simulate"  onclick="_setStudyTab('simulate')">Simulations</button>
-    </div>
-  </div>
-  <div class="act-cluster" data-act="evidence">
-    <div class="act-header">
-      <span class="act-gate-dot" data-gate="evidence" data-gate-state="{{ gate_states.evidence }}"></span>
-      <span class="act-label">Evidence</span>
-    </div>
-    <div class="act-tabs">
-      {# Study-spine reorg (spec §1, §3.3/3.4): Evidence holds everything
-         that came back — Results (raw run downloads) and Analyses
-         (analysis-step outputs) are new/promoted panels ahead of the
-         existing Visualizations pillar. #}
-      <button class="study-pillar" data-kind="results"   onclick="_setStudyTab('results')">Results</button>
-      <button class="study-pillar" data-kind="analyses"  onclick="_setStudyTab('analyses')">Analyses</button>
-      <button class="study-pillar" data-kind="visualize" onclick="_setStudyTab('visualize')">Visualizations</button>
-    </div>
-  </div>
-  <div class="act-cluster" data-act="assurance">
-    <div class="act-header">
-      <span class="act-gate-dot" data-gate="assurance" data-gate-state="{{ gate_states.assurance }}"></span>
-      <span class="act-label">Assurance</span>
-    </div>
-    <div class="act-tabs">
-      <button class="study-pillar" data-kind="tests" onclick="_setStudyTab('tests')">Tests</button>
-      {# Study-spine reorg (spec §1, §3.7/§3.8): Audit ("is the bar high
-         enough to trust?") and Build ("was the pass earned honestly?") are
-         new pillars completing the Assurance trio. Rigor scorecard + L0-L5
-         reproducibility move here from Tests; sufficiency + loop provenance
-         are new. #}
-      <button class="study-pillar" data-kind="audit" onclick="_setStudyTab('audit')">Audit</button>
-      <button class="study-pillar" data-kind="build" onclick="_setStudyTab('build')">Build</button>
-    </div>
-  </div>
-  <div class="act-cluster" data-act="decision">
-    <div class="act-header">
-      <span class="act-gate-dot" data-gate="decision" data-gate-state="{{ gate_states.decision }}"></span>
-      <span class="act-label">Decision</span>
-    </div>
-    <div class="act-tabs">
-      {# "Decide" pillar's panel kind is "conclusions" (was a sub-tab under Hypotheses). #}
-      <button class="study-pillar" data-kind="conclusions" onclick="_setStudyTab('conclusions')">{{ "Decide" if _is_v3 else "Conclusions" }}</button>
-    </div>
-  </div>
+  </span>
 </nav>
 <style>
 /* Task 4: header restructure — kind tag, promoted question, tightened status row.
@@ -252,7 +151,6 @@
 .study-kind-tag.study-kind-theoretical{background:#faf5ff;color:#6b21a8}
 .study-question-headline{margin:6px 0 0 0;font-size:1.05em;line-height:1.5;color:#1e293b;font-family:Georgia,"Times New Roman",serif}
 .study-question-headline .q-glyph{display:inline-block;font-size:0.78em;font-weight:700;font-family:ui-monospace,monospace;color:#64748b;background:#f1f5f9;padding:1px 7px;border-radius:4px;margin-right:6px;vertical-align:middle}
-.study-status-row{font-size:0.95em}
 .status-detail-panel{margin:0;padding:2px 0;background:transparent;border:none;border-radius:0;font-size:0.92em}
 .status-detail-row{display:flex;align-items:center;gap:8px;padding:3px 0}
 .status-detail-axis{min-width:140px;color:#475569;font-size:0.9em}
@@ -278,6 +176,11 @@
 .status-step.gate-status-passed .dot{background:#10b981;box-shadow:none}
 .status-step.gate-status-failed .dot{background:#ef4444;box-shadow:none}
 .status-step.gate-status-stale .dot{background:#8b5cf6;box-shadow:none}
+/* "You are here": the current lifecycle stage in the gate ladder (replaces the
+   old standalone phase pill — one clear, design-connected stage indicator). */
+.status-step.gate-current{color:#1e3a5f;font-weight:600;background:#eff6ff;border-radius:9999px;padding:1px 10px;box-shadow:inset 0 0 0 1px #bfdbfe}
+.status-step.gate-current .dot{background:#2563eb;box-shadow:none}
+.gate-current-tag{font-size:0.78em;font-weight:700;color:#2563eb;margin-left:6px;text-transform:uppercase;letter-spacing:0.04em}
 /* Fable G2 (§13.2 gate-state vocab; §9.3 palette: grey/green/amber/red/violet).
    One palette for the gate-ladder stepper dots + detail rows AND (via the
    [data-gate-state] selectors below) the act-rail dots, so "how urgent is
@@ -352,8 +255,21 @@
 .charts-panel{display:flex;flex-direction:column;gap:16px}
 .figure-card{border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;background:#fff}
 .figure-media-frame{display:block;width:100%;border:0;background:#fff}
-.figure-media-frame--native{height:480px}
+.figure-media-frame--native{height:auto;min-height:320px}  /* JS (_autosizeNativeFrames) grows this to the figure's full content height */
 .figure-media-frame--embed{min-height:200px}
+/* Explore-module launch card: a deeper interactive module (Corpus Explorer, 3D
+   viewers, …) is linked out full-size rather than squeezed into an iframe. */
+.explore-module-card{display:flex;align-items:center;justify-content:space-between;gap:16px;
+  padding:14px 18px;border:1px solid #c7d2fe;background:linear-gradient(0deg,#f5f7ff,#fff)}
+.explore-module-main{min-width:0}
+.explore-module-badge{display:inline-block;font-size:0.68rem;font-weight:700;letter-spacing:0.04em;
+  text-transform:uppercase;color:#4338ca;background:#e0e7ff;border-radius:9999px;padding:2px 9px;margin-right:8px}
+.explore-module-launch{flex:none;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;
+  text-decoration:none;font-weight:600;font-size:0.9rem;color:#fff;background:#4f46e5;
+  border-radius:7px;padding:9px 16px;transition:background .12s}
+.explore-module-launch:hover{background:#4338ca}
+:root[data-theme="dark"] .explore-module-card{border-color:#3730a3;background:linear-gradient(0deg,#1e1b4b,var(--surface))}
+:root[data-theme="dark"] .explore-module-badge{color:#c7d2fe;background:#312e81}
 /* SVGs/PNGs scale to fit their card; preserves aspect ratio so a 1400×484
    chart shrinks instead of overflowing horizontally + clipping. */
 .figure-card svg,.figure-card img.chart-img{display:block;width:100%;max-width:100%;height:auto}
@@ -536,6 +452,57 @@
 :root[data-theme="dark"] .di-gain-medium{background:rgba(245,158,11,0.15);color:#fcd34d}
 :root[data-theme="dark"] .di-gain-low{background:var(--surface-3);color:var(--text-muted)}
 :root[data-theme="dark"] .di-chip{background:var(--surface-3);color:var(--text-muted)}
+
+/* ── Cross-engine comparison view (static/comparison-view.js) ───────────
+   Heat levels are translucent hues, so one rule set reads on the light page
+   and (via the dark overrides) on the dark surfaces; values are always
+   printed in the cell, never color-only. */
+.cv-head{font-size:0.88em;margin:0 0 10px}
+.cv-chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.cv-chip{border:1px solid #cbd5e1;background:#fff;color:#334155;border-radius:9999px;padding:3px 12px;font-size:0.82em;cursor:pointer}
+.cv-chip.cv-on{background:#e0e7ff;border-color:#818cf8;color:#3730a3}
+.cv-tools{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin-bottom:8px}
+.cv-q{flex:1 1 220px;max-width:340px;padding:5px 9px;border:1px solid #cbd5e1;border-radius:6px;font-size:0.88em;background:#fff;color:inherit}
+.cv-prob{font-size:0.84em}
+.cv-count{margin-left:auto;font-size:0.82em}
+.cv-row{border:1px solid #e5e7eb;border-radius:6px;margin-bottom:4px}
+.cv-row>summary{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:6px 10px;cursor:pointer;font-size:0.88em}
+.cv-model{font-weight:600;font-family:ui-monospace,monospace}
+.cv-job,.cv-worst{color:#64748b}
+.cv-num{font-variant-numeric:tabular-nums;text-align:right}
+.cv-pill{display:inline-block;padding:1px 9px;border-radius:9999px;font-size:0.82em;background:#e2e8f0;color:#334155}
+.cv-ok{background:rgba(22,163,74,0.16);color:#166534}
+.cv-bad{background:rgba(220,38,38,0.14);color:#991b1b}
+.cv-b0{background:rgba(22,163,74,0.18);color:#166534}.cv-b1{background:rgba(132,204,22,0.22);color:#3f6212}
+.cv-b2{background:rgba(234,179,8,0.25);color:#854d0e}.cv-b3{background:rgba(249,115,22,0.22);color:#9a3412}
+.cv-b4{background:rgba(220,38,38,0.18);color:#991b1b}
+.cv-body{padding:4px 12px 12px}
+.cv-detail{display:flex;flex-wrap:wrap;gap:24px}
+.cv-sub{font-size:0.78em;text-transform:uppercase;letter-spacing:0.04em;color:#64748b;margin-bottom:4px}
+.cv-note{font-size:0.8em;color:#64748b;margin-top:4px}
+.cv-heat,.cv-runs{border-collapse:collapse;font-size:0.84em}
+.cv-heat th,.cv-heat td,.cv-runs th,.cv-runs td{padding:4px 9px;border:1px solid #e5e7eb}
+.cv-heat th,.cv-runs th{font-weight:600;text-align:left}
+.cv-heat td{text-align:center;font-variant-numeric:tabular-nums;min-width:64px}
+.cv-h0{background:rgba(22,163,74,0.25)}.cv-h1{background:rgba(132,204,22,0.28)}.cv-h2{background:rgba(234,179,8,0.30)}
+.cv-h3{background:rgba(249,115,22,0.30)}.cv-h4{background:rgba(220,38,38,0.30)}
+.cv-self,.cv-na{color:#94a3b8}
+.cv-err{color:#64748b;max-width:420px;word-break:break-word}
+.cv-more{margin:8px 0;padding:5px 14px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer}
+:root[data-theme="dark"] .cv-chip,:root[data-theme="dark"] .cv-more{background:var(--surface-3);border-color:var(--border-2);color:var(--text)}
+:root[data-theme="dark"] .cv-chip.cv-on{background:var(--active);border-color:#6366f1;color:#c7d2fe}
+:root[data-theme="dark"] .cv-q{background:var(--field);border-color:var(--border-2);color:var(--text)}
+:root[data-theme="dark"] .cv-row,:root[data-theme="dark"] .cv-heat th,:root[data-theme="dark"] .cv-heat td,
+:root[data-theme="dark"] .cv-runs th,:root[data-theme="dark"] .cv-runs td{border-color:var(--border)}
+:root[data-theme="dark"] .cv-job,:root[data-theme="dark"] .cv-worst,:root[data-theme="dark"] .cv-sub,
+:root[data-theme="dark"] .cv-note,:root[data-theme="dark"] .cv-err{color:var(--text-muted)}
+:root[data-theme="dark"] .cv-pill{background:var(--surface-3);color:var(--text)}
+:root[data-theme="dark"] .cv-ok,:root[data-theme="dark"] .cv-b0{background:rgba(22,163,74,0.20);color:#86efac}
+:root[data-theme="dark"] .cv-b1{background:rgba(132,204,22,0.20);color:#bef264}
+:root[data-theme="dark"] .cv-b2{background:rgba(234,179,8,0.20);color:#fde047}
+:root[data-theme="dark"] .cv-b3{background:rgba(249,115,22,0.22);color:#fdba74}
+:root[data-theme="dark"] .cv-bad,:root[data-theme="dark"] .cv-b4{background:rgba(220,38,38,0.22);color:#fca5a5}
+:root[data-theme="dark"] .cv-self,:root[data-theme="dark"] .cv-na{color:var(--text-muted)}
 </style>
 
 <style>
@@ -577,6 +544,8 @@
 :root[data-theme="dark"] .tag-input{border-color:var(--border-2);background:var(--field);color:var(--text)}
 </style>
 <section class="study-tab-panel active" data-kind="overview" id="panel-overview">
+  {# The Export menu moved OUT of the Overview panel to the top-right of the
+     study tab bar (see the .study-export-wrap in <nav class="study-tabs">). #}
   <div class="study-overview">
 
     {# ─── v4 narrative spine. Reading order: Question & approach → Findings
@@ -604,6 +573,43 @@
     {% set _bl = study.baseline or [] %}
     {% set _bt = study.behavior_tests or study.expected_behavior or [] %}
 
+    {# ─── One-stop Overview: Claim → Background → Model → Results (+ metrics &
+       key figure) → Findings. Scoped styles for the new ov-* blocks. ──────── #}
+    <style>
+      .study-overview .ov-metrics{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0 4px}
+      .study-overview .ov-metric{flex:1 1 120px;min-width:110px;border:1px solid var(--border,#e5e7eb);
+        border-radius:8px;padding:9px 12px;background:var(--surface-2,#f8fafc)}
+      .study-overview .ov-metric-v{font-size:1.15em;font-weight:700;color:#0f172a;line-height:1.1}
+      .study-overview .ov-metric-k{font-size:0.72em;color:#64748b;margin-top:3px;text-transform:uppercase;letter-spacing:.02em}
+      .study-overview .ov-metric-pass{border-left:3px solid #10b981}
+      .study-overview .ov-metric-warn{border-left:3px solid #d97706}
+      .study-overview .ov-metric-fail{border-left:3px solid #b91c1c}
+      .study-overview .ov-methods{margin:4px 0 0 0;padding-left:18px}
+      .study-overview .ov-methods li{font-size:0.86em;color:#475569;line-height:1.45;margin:3px 0}
+      .study-overview .ov-tablink{font-size:0.8em;font-weight:600;text-decoration:none;color:#2563eb;margin-left:6px}
+      .study-overview .ov-tablink:hover{text-decoration:underline}
+      .study-overview .ov-keyfig{margin:12px 0 0}
+      .study-overview .ov-keyfig iframe{width:100%;height:440px;border:1px solid var(--border,#e5e7eb);border-radius:8px;background:#fff}
+      .study-overview .ov-keyfig-cap{font-size:0.75em;color:#94a3b8;margin:5px 2px 0}
+      /* provenance: citation chips + anchors + sources list */
+      .study-overview .ov-cite{display:inline-flex;align-items:center;font-size:0.7em;font-weight:600;
+        line-height:1.3;padding:1px 7px;border-radius:9999px;background:#eff6ff;color:#1d4ed8;
+        white-space:nowrap;text-decoration:none;border:1px solid transparent;margin:0 2px 2px 0}
+      .study-overview a.ov-cite:hover{border-color:#1d4ed8;text-decoration:none}
+      .study-overview .ov-cite.unknown{background:#f1f5f9;color:#64748b}
+      .study-overview .ov-anchor{padding:8px 0;border-bottom:1px solid var(--border,#e5e7eb);font-size:0.9em}
+      .study-overview .ov-anchor:last-child{border-bottom:none}
+      .study-overview .ov-anchor-exp{color:#0f172a;font-weight:600}
+      .study-overview .ov-anchor-obs{font-family:ui-monospace,Menlo,monospace;font-size:0.82em;color:#475569}
+      .study-overview .ov-anchor-src{color:#64748b;font-size:0.85em;margin-top:2px}
+      .study-overview .ov-anchor-met{color:#065f46;font-weight:600}
+      .study-overview .ov-sources{display:grid;gap:2px;margin-top:8px}
+      .study-overview .ov-src{padding:6px 10px;border-bottom:1px solid var(--border,#f1f5f9);font-size:0.85em;scroll-margin-top:90px}
+      .study-overview .ov-src:target{background:#eff6ff;border-radius:6px}
+      .study-overview .ov-src .ov-src-k{font-family:ui-monospace,Menlo,monospace;font-size:0.82em;color:#94a3b8}
+      .study-overview .ov-src .ov-src-t{color:#334155}
+    </style>
+
     <div class="ctr-block">
       <h2 class="overview-label ctr-h">Claim</h2>
       <p class="ctr-text">{{ study.claim or study.question or '' }}</p>
@@ -612,23 +618,75 @@
       {% endif %}
     </div>
 
+    {% if study.question or study.hypothesis %}
     <div class="ctr-block">
-      <h2 class="overview-label ctr-h">Test</h2>
-      <p class="ctr-text">{{ study.experiment or study.objective or '' }}</p>
-      {% if _bl or _bt %}
+      <h2 class="overview-label ctr-h">Background</h2>
       <div class="ctr-meta">
-        {% if _bl %}<div class="ctr-meta-row"><span class="ctr-meta-k">Model</span> {% for b in _bl %}<code>{{ b.name or b.composite }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</div>{% endif %}
-        {% if _bt %}<div class="ctr-meta-row"><span class="ctr-meta-k">Measures</span> {% for tt in _bt %}<span class="ctr-meta-item">{{ (tt.description if (tt is mapping and tt.description) else (tt.name if tt is mapping else tt)) }}</span>{% if not loop.last %}<span class="ctr-dot">·</span>{% endif %}{% endfor %}</div>{% endif %}
+        {% if study.question %}<div class="ctr-meta-row"><span class="ctr-meta-k">Question</span> <span class="ctr-meta-item">{{ study.question }}</span></div>{% endif %}
+        {% if study.hypothesis %}<div class="ctr-meta-row"><span class="ctr-meta-k">Hypothesis</span> <span class="ctr-meta-item">{{ study.hypothesis }}</span></div>{% endif %}
       </div>
-      {% endif %}
     </div>
+    {% endif %}
+
+    <div class="ctr-block">
+      <h2 class="overview-label ctr-h">Model &amp; approach</h2>
+      <p class="ctr-text">{{ study.experiment or study.objective or '' }}</p>
+      <div class="ctr-meta">
+        {% if _bl %}<div class="ctr-meta-row"><span class="ctr-meta-k">Model</span> {% for b in _bl %}<code>{{ b.name or b.composite }}</code>{% if not loop.last %}, {% endif %}{% endfor %}<a class="ov-tablink" href="#" onclick="_setStudyTab('compose');return false;">model →</a></div>{% endif %}
+        {% if study.implemented_methods %}
+        <ul class="ov-methods">{% for m in study.implemented_methods %}<li>{{ m }}</li>{% endfor %}</ul>
+        {% elif _bt %}
+        <div class="ctr-meta-row"><span class="ctr-meta-k">Measures</span> <span class="ctr-meta-item">{{ _bt|length }} behavior test{{ 's' if _bt|length != 1 else '' }}</span><a class="ov-tablink" href="#" onclick="_setStudyTab('audit');return false;">see Tests →</a></div>
+        {% endif %}
+      </div>
+    </div>
+
+    {# ─── Provenance & sources: the resolved Sources list — each bibkey this
+       study cites, mapped to "Author Year" from references/papers.bib, so a
+       reader can trace any value back to where it came from (citation chips
+       elsewhere link to these #sref-<key> anchors). Placed right after the
+       model so the literature basis sits beside the model it justifies.
+       The per-anchor detail (expectation → observable → source) has ONE home,
+       the Tests panel — it is deliberately NOT duplicated here. (§2 R2:
+       absent when the study cites nothing.) #}
+    {% set _refs = references|default({}) %}
+    {% set _scites = study_cites|default([]) %}
+    {% if _scites %}
+    <div class="ctr-block ov-prov">
+      <h2 class="overview-label ctr-h">Provenance &amp; sources</h2>
+      <div class="ctr-meta-k" style="margin-top:12px">Sources ({{ _scites|length }})</div>
+      <div class="ov-sources">
+      {% for k in _scites %}
+        {% set r = _refs[k] %}
+        <div class="ov-src" id="sref-{{ k }}">
+          <b class="ov-src-t">{{ r.label if r else k }}</b> <span class="ov-src-k">{{ k }}</span>
+          {% if r and r.title %}<div class="ov-src-t">{{ r.title }}</div>{% endif %}
+          {% if r and (r.author or r.year) %}<div class="ctr-meta-k" style="text-transform:none">{{ r.author }}{% if r.author and r.year %} · {% endif %}{{ r.year }}{% if r.url %} · <a href="{{ r.url if r.url.startswith('http') else 'https://doi.org/' + r.url }}" target="_blank" rel="noopener">source ↗</a>{% endif %}</div>{% endif %}
+        </div>
+      {% endfor %}
+      </div>
+    </div>
+    {% endif %}
 
     <div class="ctr-block">
       <h2 class="overview-label ctr-h">Result</h2>
       <p class="ctr-text">{{ study.result or _report.main_insight or (_f0.statement if _f0 else '') or '' }}</p>
+      {% set _metrics = _report.key_metrics or derived_metrics %}
+      {% if _metrics %}
+      <div class="ov-metrics">
+        {% for km in _metrics %}
+        <div class="ov-metric ov-metric-{{ (km.status or 'info')|lower }}">
+          <div class="ov-metric-v">{{ km.value }}</div>
+          <div class="ov-metric-k">{{ km.label }}</div>
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
       {% if result_figure %}
       <figure class="ctr-figure">{{ result_figure | safe }}</figure>
       {% endif %}
+      {# Overview "key figure" removed: the full figure set renders right below in
+         the Visualizations gallery, so a single hero figure here was redundant. #}
       {% if study.findings %}
     <div class="overview-section findings-section">
       <h2 class="overview-label">🔬 Findings — what this study taught us</h2>
@@ -670,7 +728,7 @@
                  hidden) Tests panel — _gotoStudyTab switches to it via the
                  existing _setStudyTab path, then scrolls, instead of a plain
                  href="#anchor" that silently fails on a display:none panel. #}
-              {% if f.evidence.from_test %}via test <a href="#bt-{{ _ftok }}" onclick="_gotoStudyTab('tests','bt-{{ _ftok }}');return false;"><code>{{ f.evidence.from_test }}</code></a> · {% endif %}
+              {% if f.evidence.from_test %}via test <a href="#bt-{{ _ftok }}" onclick="_gotoStudyTab('audit','bt-{{ _ftok }}');return false;"><code>{{ f.evidence.from_test }}</code></a> · {% endif %}
               {% if f.evidence.from_run %}in run <a href="#run-{{ _rtok }}"><code>{{ f.evidence.from_run }}</code></a>{% endif %}
               {% if f.evidence.window %} ({{ f.evidence.window }}){% endif %}
               {% if f.evidence.smoking_gun %}<details style="display:inline-block;margin-left:4px"><summary>smoking gun</summary><pre style="white-space:pre-wrap;margin:4px 0 0 0;padding:6px 8px;background:#fff;border-radius:3px;font-size:0.85em;font-family:inherit">{{ f.evidence.smoking_gun }}</pre></details>{% endif %}
@@ -692,7 +750,7 @@
             <div class="finding-expected">
               {% if f.expected.range %}<strong>expected:</strong> {{ f.expected.range }} · {% endif %}
               {% if f.expected.threshold is defined %}<strong>threshold:</strong> {{ f.expected.threshold | humanize_assertion }} · {% endif %}
-              {% if f.expected.cites %}cites: {% for c in f.expected.cites %}<code>{{ c }}</code>{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}
+              {% if f.expected.cites %}cites: {% set _r = references|default({}) %}{% for c in f.expected.cites %}<a class="ov-cite{{ '' if c in _r else ' unknown' }}" href="#sref-{{ c }}"{% if _r[c] and _r[c].title %} title="{{ _r[c].title }}"{% endif %}>{{ _r[c].label if _r[c] else c }}</a>{% endfor %}{% endif %}
             </div>
             {% if f.expected.summary %}<div class="finding-exp-summary"><em>Reference says:</em> {{ f.expected.summary }}</div>{% endif %}
             {% endif %}
@@ -736,7 +794,96 @@
 </section>
 
 
-{# ─── Compose tab: Build + Baseline + Variants + Interventions ── #}
+{# ─── Visualizations tab: all of this study's figures, moved out of Overview
+     into their own tab (loaded when the tab opens). Loaders unchanged
+     (_loadNativeGallery / _loadCharts / _loadRemoteFigures); all element ids
+     preserved (#visualize-section, #native-gallery-panel, #viz-charts-panel,
+     #figures-empty-message) so existing hooks + deep links keep working. #}
+<section class="study-tab-panel" data-kind="visualize" id="panel-visualize" hidden>
+  <div class="overview-section" id="overview-figures-section">
+
+
+  <div class="overview-section study-figures figure-gallery" id="visualize-section">
+
+    {# Figures download moved to the study tab bar's ↓ Export menu (top-right);
+       the per-tab "↓ visualizations" button + "Figures" heading were removed. #}
+
+    <div id="native-gallery-panel" class="figure-mount"><div class="viv-loading"><span class="viv-loading-spin" aria-hidden="true"></span><span>Loading figures…</span></div></div>
+
+    {# ─── Embedded HTML visualizations (e.g. pre-execution preview pages
+         produced by a runner script). study.embed_visualizations is a list of
+         {name, url, description} entries; each renders as an inline iframe
+         alongside the native gallery / auto-rendered charts, so a biologist
+         gets immediate payoff without waiting for runs.db / Visualization-
+         class plumbing.
+
+         Fable §4.5 (Task V2): same `.figure-card` shell as the other two
+         figure sources — no bordered/backgrounded header bar. The name +
+         "Open in new tab" affordance move into the caption row footer,
+         alongside a muted `embed` source chip. `embed-viz-card` stays as a
+         second class for `_figuresHasEmbeds()` / existing hooks to key on.
+
+         Task V3: `v.run_id` is populated only for the auto-rendered
+         studies/<name>/viz/*.html source (discover_viz_html_files attaches
+         the run whose data the file represents); hand-authored
+         reports/figures/ entries and study.yaml-declared embeds have no
+         run_id key, so `{% if v.run_id %}` omits the link rather than
+         fabricate one. The anchor is server-rendered here (unlike the
+         async native/chart sources) and wired via the SAME delegated
+         `_wireFigureRunLinks` listener, called once at load in
+         study-detail.js since these cards exist in the DOM from page load.
+    #}
+    {% if study.embed_visualizations %}
+    {% for v in study.embed_visualizations %}
+    {% if v.mode == 'launch' or v.module %}
+    {# A deeper interactive Explore module (e.g. the Corpus Explorer): too rich to
+       cram into an inline iframe, so link out to it full-size. These are the same
+       modules the Explore tab lists; this is the study→module connection. #}
+    <div class="figure-card explore-module-card">
+      <div class="explore-module-main">
+        <span class="explore-module-badge">Explore module</span>
+        <span class="figure-title">{{ v.name }}</span>
+        {% if v.description %}<p class="figure-desc muted">{{ v.description }}</p>{% endif %}
+      </div>
+      <a href="{{ v.url }}" target="_blank" rel="noopener" class="explore-module-launch">Open {{ v.name }} <span aria-hidden="true">→</span></a>
+    </div>
+    {% else %}
+    <div class="figure-card embed-viz-card">
+      <iframe src="{{ v.url }}"
+              class="figure-media-frame figure-media-frame--embed"
+              loading="lazy" title="{{ v.name }}"
+              onload="window.__fitFigureFrame&&window.__fitFigureFrame(this)"
+              ></iframe>
+      {% if v.description %}
+      <p class="figure-desc muted">{{ v.description }}</p>
+      {% endif %}
+      <div class="figure-caption-row">
+        <span class="figure-source-chip">embed</span>
+        <span class="figure-title">{{ v.name }}</span>
+        {% if v.run_id %}
+        <a href="#" class="figure-run-link" data-run-id="{{ v.run_id }}">from run {{ v.run_id }} ↗</a>
+        {% endif %}
+        <a href="{{ v.url }}" target="_blank" class="figure-open-link">Open in new tab ↗</a>
+      </div>
+    </div>
+    {% endif %}
+    {% endfor %}
+    {% endif %}
+
+    <div id="viz-charts-panel" class="charts-panel figure-mount"></div>
+
+    {# Shared empty state for the Figures section (Fable A #3). The native
+       gallery and latest-run charts each resolve async and embeds render
+       synchronously above; JS shows this line only once all three have
+       reported and none produced content — never while any one of them
+       still holds actual figures. #}
+    <p id="figures-empty-message" class="empty-message" style="display:none">No figures yet.</p>
+  </div>
+  </div>
+</section>
+
+
+{# ─── Model tab (Design): composition + Readouts ────────────────────────────── #}
 <section class="study-tab-panel" data-kind="compose" id="panel-compose" hidden>
   <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:8px;">
     <h2 class="overview-label" style="margin:0">Model composition</h2>
@@ -1120,51 +1267,87 @@
   {% endif %}
 
 
+
+  {# Readouts (Phase 1): the emit CONTRACT, re-homed from its own tab into
+     Model. Loaders _loadReadouts() + _loadReadoutsDownloadPointer() and all
+     ids (#readouts-emitter / #readouts-download / #readouts-table) unchanged. #}
+  <div class="overview-section" id="model-readouts-section">
+    <h3>Readouts</h3>
+
+  <div class="observables-section">
+    {# Emitter summary — always visible, one line (kind · interval · scope →
+       output), auto-filled from the composite's resolved default emitter. #}
+    <div id="readouts-emitter" data-study="{{ name }}" style="margin:0 0 14px">
+      <div class="viv-loading"><span class="viv-loading-spin" aria-hidden="true"></span><span>Loading emitter…</span></div>
+    </div>
+
+    {# Points at Simulations' raw-data downloads rather than duplicating them;
+       _loadReadoutsDownloadPointer only shows it when there's data to download. #}
+    <div id="readouts-download" style="margin:0 0 12px 0"></div>
+
+    <div id="readouts-table" data-study="{{ name }}">
+      <div class="viv-loading"><span class="viv-loading-spin" aria-hidden="true"></span><span>Loading readouts from the composite emit plan…</span></div>
+    </div>
+
+    {% if study.expected_behavior %}
+    <details style="margin-top: 1.4em;">
+      <summary class="muted">How observables tie to Expected Behavior</summary>
+      <p style="font-size: 0.9em;">Observables can be referenced by name in an
+      <code>expected_behavior[i].measure</code> block (e.g. <code>kind: bulk_count, id:
+      "MONOMER0-160[c]"</code>). When the dashboard validates a study, it cross-checks
+      that every <code>measure</code> resolves to a declared observable, or to a
+      built-in helper.</p>
+    </details>
+    {% endif %}
+  </div>
+  </div>
+
 </section>
 
 
-{# ─── Simulate tab: read-only runs record ───────────────────────────
-   Launching lives entirely in the header buttons (Reproduce / Run current
-   spec) now — this panel is ONLY the Simulations-DB table (sim-table.js),
-   filtered to this study via /api/simulations?study=<slug>, populated by
-   _loadStudySims(). No reproduce-card, no simulation_set cards, no
-   Configure & Run mount, no remote-run form.
-   Study-spine reorg (spec §1, §3.2): panel `data-kind` stays "simulate"
-   (only its act-cluster membership moved, Evidence→Design) and the old
-   "Study artifacts" strip (analysis result files + raw-data downloads)
-   split out into the new Results/Analyses panels below — see
-   panel-results / panel-analyses. #}
+{# ─── Simulations tab (Evidence): Runs | Results | Analysis subtabs ──────────
+   Phase 1: the former Results + Analyses tabs are re-homed here as secondary
+   subtabs alongside the runs record. _setSimSubtab (study-detail.js) shows/
+   hides the three inner panels; dispatch loads all three on tab entry so a
+   subtab switch never shows an empty box. All element ids preserved. #}
 <section class="study-tab-panel" data-kind="simulate" id="panel-simulate" hidden>
+  <div class="sim-subtabs" role="tablist" style="display:flex;gap:4px;margin:0 0 16px 0;border-bottom:1px solid #e2e8f0">
+    <button type="button" class="sim-subtab active" data-subtab="runs" role="tab" aria-selected="true" onclick="_setSimSubtab('runs')">Runs</button>
+    <button type="button" class="sim-subtab" data-subtab="results" role="tab" aria-selected="false" onclick="_setSimSubtab('results')">Results</button>
+    <button type="button" class="sim-subtab" data-subtab="analysis" role="tab" aria-selected="false" onclick="_setSimSubtab('analysis')">Analysis</button>
+  </div>
+
+  <div class="sim-subpanel active" data-subpanel="runs" id="sim-subpanel-runs">
+
+{# Launch actions relocated here from the study header (they were crowding the
+   top-right corner where the docked investigation graph parks, and they belong
+   with the runs they produce). All element ids preserved so study-detail.js
+   wires them unchanged; still live-backend only (hidden in the snapshot). #}
+<div id="sim-run-actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 16px 0">
+  <button type="button" id="study-run-current-spec" class="action-btn" title="Run this study's CURRENT baseline spec (POST /api/study-run-baseline) as a brand-new run">▶ Run current spec</button>
+  <button type="button" id="study-reproduce" class="btn-mini" title="Replay this study's most recent run's RECORDED manifest verbatim (POST /api/study-reproduce) — ignores any study.yaml edits made since">↻ Reproduce</button>
+  {# item 110: dispatch ANY registered process-bigraph composite_id (e.g. pbg-native's
+     v2ecoli.composites.lineage_ray_batch, item 101/109) to the remote compute backend --
+     independent of this study's own pinned baseline composite. Remote-pinned only, same
+     gate as "Run current spec" (see _dispatchRemoteComposite in study-detail.js). #}
+  <button type="button" id="study-run-composite" class="btn-mini" title="Dispatch a specific process-bigraph composite_id to the remote compute backend (pbg-native multi_node/mbp, or the Nextflow campaign path) — advanced, independent of this study's own pinned baseline">⚙ Dispatch composite</button>
+</div>
 
 <div class="overview-section" id="simulations-section">
-  <h2>Simulations</h2>
   <div id="study-sim-table" style="overflow-x:auto"><div class="viv-loading"><span class="viv-loading-spin" aria-hidden="true"></span><span>Loading simulations…</span></div></div>
   <div id="study-run-detail" style="margin-top:14px"></div>
 </div>
 
-</section>
+  </div>
 
-{# ─── Results tab (Evidence): latest-run preview + raw simulation data
-   downloads ────────────────────────────────────────────────────────────
-   Study-spine reorg (spec §1, §3.3; plan Task 4): relocated out of the
-   Simulations panel's old "Study artifacts" strip (downloads-only, Task 1),
-   then upgraded with a per-store PREVIEW of the study's latest run —
-   sparkline + first/last/min/max per emitted store path, via
-   /api/study-results -> lib/results_views.build_study_results. Full arrays
-   stay in the downloads below (never fetched into this preview).
-   `id="exports-downloads"` stays the jump target for the Readouts tab's
-   pointer link (`_gotoStudyTab('results', 'exports-downloads')`).
-   `#raw-data-download-all` is a client-side sequential-download button
-   (populated/shown by _loadResults, triggered by _downloadAllRawExports) —
-   same element ids as before so those loaders bind unchanged. #}
-<section class="study-tab-panel" data-kind="results" id="panel-results" hidden>
+  <div class="sim-subpanel" data-subpanel="results" id="sim-subpanel-results" hidden>
 
 <div class="overview-section" id="results-section">
-  <h2>Results</h2>
-  <p class="muted">What came back from this study's runs — a per-store preview of the latest run, plus the raw emitter store (zarr/parquet/runs.db) for every run.</p>
+  {# Compact run summary (N runs · completed · latest run + time · n_steps ·
+     emitter · size) — auto-filled by _loadResultsSummary from the runs list. #}
+  <div id="results-summary" data-study="{{ name }}" style="margin:0 0 16px"></div>
 
-  <h4>Latest run preview</h4>
-  <p class="muted" style="font-size:0.9em">Per-store sparkline + first/last/min/max from the most recent run's emitted trajectory. This is a downsampled PREVIEW, not the full data — use the per-store or Download-all links for the complete arrays.</p>
+  <h4>Latest run preview <span class="muted" style="font-size:0.8em;font-weight:normal">— downsampled sparkline + first/last/min/max per store</span></h4>
   <div id="results-preview" data-study="{{ name }}">
     <div class="viv-loading"><span class="viv-loading-spin" aria-hidden="true"></span><span>Loading results preview…</span></div>
   </div>
@@ -1177,15 +1360,9 @@
   <div id="raw-data-list"><div class="viv-loading"><span class="viv-loading-spin" aria-hidden="true"></span><span>Loading runs…</span></div></div>
 </div>
 
-</section>
+  </div>
 
-{# ─── Analyses tab (Evidence): analysis-step result files ─────────────────
-   Study-spine reorg (spec §1, §3.4): promoted out of the Simulations
-   panel's old "Study artifacts" strip into its own Evidence panel. Reuses
-   /api/study-analysis-outputs / -file / -zip unchanged — same element ids
-   as before so the existing loader (_loadAnalyses, was
-   _loadAnalysisOutputs) binds unchanged; only the markup + panel moved. #}
-<section class="study-tab-panel" data-kind="analyses" id="panel-analyses" hidden>
+  <div class="sim-subpanel" data-subpanel="analysis" id="sim-subpanel-analysis" hidden>
 
   {# Analyses to run at dispatch time — which post-run analyses this study's
      dispatch should trigger, translated into v2ecoli's analysis_options
@@ -1207,8 +1384,8 @@
   </div>
 
 <div class="overview-section" id="analyses-results-section">
-  <h2>Analyses</h2>
-  <p class="muted">Result files written by this study's analysis steps.</p>
+  <p class="muted" style="margin:0 0 12px 0">Derived result files (<code>.csv</code>/<code>.tsv</code>) computed from the runs —
+  distinct from <strong>Results</strong>, which holds the raw emitted arrays.</p>
 
   <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap">
     <span class="muted" style="margin-right:auto;font-weight:600">Analysis result files</span>
@@ -1220,139 +1397,26 @@
   </div>
 </div>
 
-</section>
-
-<section class="study-tab-panel" data-kind="readouts" id="panel-readouts" hidden>
-  <div class="observables-section">
-    <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap">
-      <h3 class="section-title" style="margin-right:auto">Readouts</h3>
-    </div>
-    <p class="muted">The Design-time emit <strong>contract</strong>: what the emitter is
-    configured to persist, which store paths it declares, and the shape of what lands on
-    disk. No observed values here — see Results for what actually came back from a run.</p>
-
-    <h4>Emitter &amp; config</h4>
-    <p class="muted" style="font-size:0.9em">The emitter class, its write-path module, emit
-    interval/buffer, output location, and emit scope — from
-    <code>lib/emitters.py</code> and this study's (or the workspace's)
-    <code>runtime.default_emitter</code>.</p>
-    <div id="readouts-emitter" data-study="{{ name }}">
-      <div class="viv-loading"><span class="viv-loading-spin" aria-hidden="true"></span><span>Loading emitter configuration…</span></div>
-    </div>
-
-    <h4>Emitted paths</h4>
-    <p class="muted" style="font-size:0.9em">Each row is an emitter <code>store_path</code>
-    the composite will save; authored entries in <code>study.yaml</code> add names,
-    descriptions, and units on top.</p>
-
-    {# Points at Simulations' raw-data downloads (Study artifacts strip)
-       rather than duplicating them (Task C4, repointed by Task E2 when
-       Exports was folded into Simulations — Simulations is now the single
-       "get the data" tab). Populated by _loadReadoutsDownloadPointer, which
-       only shows the pointer when there's actually data to download (never
-       links to an empty tab). #}
-    <div id="readouts-download" style="margin:0 0 16px 0"></div>
-
-    <div id="readouts-table" data-study="{{ name }}">
-      <div class="viv-loading"><span class="viv-loading-spin" aria-hidden="true"></span><span>Loading readouts from the composite emit plan…</span></div>
-    </div>
-
-    <h4>Outputs &amp; shapes</h4>
-    <p class="muted" style="font-size:0.9em">Store path, dtype, shape
-    <code>(n_steps, …)</code>, units, and a best-effort byte estimate for each emitted
-    leaf.</p>
-    <div id="readouts-shapes" data-study="{{ name }}">
-      <div class="viv-loading"><span class="viv-loading-spin" aria-hidden="true"></span><span>Loading output shapes…</span></div>
-    </div>
-
-    {% if study.expected_behavior %}
-    <details style="margin-top: 1.4em;">
-      <summary class="muted">How observables tie to Expected Behavior</summary>
-      <p style="font-size: 0.9em;">Observables can be referenced by name in an
-      <code>expected_behavior[i].measure</code> block (e.g. <code>kind: bulk_count, id:
-      "MONOMER0-160[c]"</code>). When the dashboard validates a study, it cross-checks
-      that every <code>measure</code> resolves to a declared observable, or to a
-      built-in helper.</p>
-    </details>
-    {% endif %}
   </div>
 </section>
 
-<section class="study-tab-panel" data-kind="visualize" id="panel-visualize" hidden>
 
-  <div class="overview-section study-figures figure-gallery" id="visualize-section">
+{# ─── Audit tab (Assurance): Tests ("the bar") first, then readiness gaps +
+   sufficiency + quality + reproducibility + sourcing. Phase 1 folds the former
+   Tests tab in as the first section; all ids preserved (report-cards-panel,
+   tests-list, bt-<id>, audit-readiness, check-group-*). #}
+<section class="study-tab-panel" data-kind="audit" id="panel-audit" hidden>
 
-    {# Quick download of this study's figures (panels + its stitched composite)
-       as a zip, right where the figures are viewed. Same handler as the
-       investigation card's ↓ figures. #}
-    {% if study.visualizations %}
-    <div class="viz-actions-row" style="display:flex; justify-content:flex-end; margin-bottom:10px;">
-      <button type="button" class="btn-mini" onclick="window._vivStudyFiguresFromCard(event, '{{ study.name }}')" title="Download this study's visualizations (figure panels + its composite) as a zip">↓ visualizations</button>
-    </div>
-    {% endif %}
-
-    <div id="native-gallery-panel" class="figure-mount"><div class="viv-loading"><span class="viv-loading-spin" aria-hidden="true"></span><span>Loading figures…</span></div></div>
-
-    {# ─── Embedded HTML visualizations (e.g. pre-execution preview pages
-         produced by a runner script). study.embed_visualizations is a list of
-         {name, url, description} entries; each renders as an inline iframe
-         alongside the native gallery / auto-rendered charts, so a biologist
-         gets immediate payoff without waiting for runs.db / Visualization-
-         class plumbing.
-
-         Fable §4.5 (Task V2): same `.figure-card` shell as the other two
-         figure sources — no bordered/backgrounded header bar. The name +
-         "Open in new tab" affordance move into the caption row footer,
-         alongside a muted `embed` source chip. `embed-viz-card` stays as a
-         second class for `_figuresHasEmbeds()` / existing hooks to key on.
-
-         Task V3: `v.run_id` is populated only for the auto-rendered
-         studies/<name>/viz/*.html source (discover_viz_html_files attaches
-         the run whose data the file represents); hand-authored
-         reports/figures/ entries and study.yaml-declared embeds have no
-         run_id key, so `{% if v.run_id %}` omits the link rather than
-         fabricate one. The anchor is server-rendered here (unlike the
-         async native/chart sources) and wired via the SAME delegated
-         `_wireFigureRunLinks` listener, called once at load in
-         study-detail.js since these cards exist in the DOM from page load.
-    #}
-    {% if study.embed_visualizations %}
-    {% for v in study.embed_visualizations %}
-    <div class="figure-card embed-viz-card">
-      <iframe src="{{ v.url }}"
-              class="figure-media-frame figure-media-frame--embed"
-              loading="lazy" title="{{ v.name }}"
-              onload="window.__fitFigureFrame&&window.__fitFigureFrame(this)"
-              ></iframe>
-      {% if v.description %}
-      <p class="figure-desc muted">{{ v.description }}</p>
-      {% endif %}
-      <div class="figure-caption-row">
-        <span class="figure-source-chip">embed</span>
-        <span class="figure-title">{{ v.name }}</span>
-        {% if v.run_id %}
-        <a href="#" class="figure-run-link" data-run-id="{{ v.run_id }}">from run {{ v.run_id }} ↗</a>
-        {% endif %}
-        <a href="{{ v.url }}" target="_blank" class="figure-open-link">Open in new tab ↗</a>
-      </div>
-    </div>
-    {% endfor %}
-    {% endif %}
-
-    <div id="viz-charts-panel" class="charts-panel figure-mount"></div>
-
-    {# Shared empty state for the Figures section (Fable A #3). The native
-       gallery and latest-run charts each resolve async and embeds render
-       synchronously above; JS shows this line only once all three have
-       reported and none produced content — never while any one of them
-       still holds actual figures. #}
-    <p id="figures-empty-message" class="empty-message" style="display:none">No figures yet.</p>
+  {# Readiness gaps (the deterministic report linter, GET /api/report-lint)
+     made the actionable TOP of the Audit tab: the exact, code-computed fixes
+     that make this study release-ready. Filled by _renderAuditReadiness; shows
+     a ✓ Ready card when there are none. Rendered FIRST, above the gates and
+     behavioral tests. #}
+  <div id="audit-readiness" data-slug="{{ name }}" style="margin:0 0 18px 0">
+    <div class="viv-loading"><span class="viv-loading-spin" aria-hidden="true"></span><span>Loading readiness…</span></div>
   </div>
-</section>
 
-<section class="study-tab-panel" data-kind="tests" id="panel-tests" hidden>
-  <h2>Tests</h2>
-  <p class="muted" style="margin:0 0 12px 0"><strong>The bar.</strong> What must be true for this model to count as correct — the acceptance criteria, their bands, and the report cards that grade them.</p>
+  <div class="overview-section" id="audit-tests-section">
 
   {# C5 moved literature_anchors here verbatim from the dissolved Overview
      "Plan & provenance" group. C6 restyles it as an "Expectations" band: each
@@ -1556,9 +1620,17 @@
       {% if _out %}
       <div style="margin-top:6px;font-size:0.85em;padding:6px 10px;background:#fff;border:1px solid #e2e8f0;border-radius:3px">
         <strong>Latest result:</strong>
-        {% for k, v in _out.items() if k != 'result' %}
+        {# `_out` is usually a mapping of observable -> value, but some studies
+           record a plain string/scalar. Guard `.items()` so a string result
+           renders as-is instead of raising UndefinedError and aborting the
+           whole per-study shell render (which silently 404s the snapshot). #}
+        {% if _out is mapping %}
+          {% for k, v in _out.items() if k != 'result' %}
           <code style="font-family:ui-monospace,monospace;color:#475569;margin-right:8px">{{ k }}: {{ v }}</code>
-        {% endfor %}
+          {% endfor %}
+        {% else %}
+          <code style="font-family:ui-monospace,monospace;color:#475569;margin-right:8px">{{ _out }}</code>
+        {% endif %}
       </div>
       {% endif %}
       {% if b.measure or b.pass_if or b.given or b.expect %}
@@ -1602,23 +1674,7 @@ cites:   {{ b.cites|tojson }}{% endif %}</pre>
   </ul>
   {% endif %}
   </div>
-</section>
-
-{# ─── Audit tab (Assurance) — NEW: "is the bar high enough to trust?" ──────
-   Study-spine reorg (spec §3.7): three groups, all filled client-side by
-   _loadAudit (dispatched from _setStudyTab('audit')) — none are fields
-   already sitting on `study`, all are live computes:
-     1. Sufficiency — viva_superpowers.test_audit.build_audit_report + gate,
-        via GET /api/study-test-audit (lib.audit_panel_views).
-     2. Quality (rigor scorecard) — MOVED here from Tests (Fable G5),
-        unchanged GET /api/study-rigor / _loadQualityChecks.
-     3. Reproducibility (L0-L5) — MOVED here from Tests (Fable G6),
-        unchanged GET /api/study-audit / _loadReproducibilityChecks.
-   Each mount degrades to an explicit unavailable(reason) message rather
-   than an empty box (§2 R2). #}
-<section class="study-tab-panel" data-kind="audit" id="panel-audit" hidden>
-  <h2>Audit</h2>
-  <p class="muted" style="margin:0 0 12px 0"><strong>Is the bar sound?</strong> Whether the tests themselves are rigorous and matched to the problem — sufficiency, where the model was sourced, and the rigor + reproducibility scorecards.</p>
+  </div>
 
   <div class="checks-band">
     <div class="check-group check-group-sufficiency" id="audit-sufficiency" data-check-group="sufficiency">
@@ -1643,22 +1699,39 @@ cites:   {{ b.cites|tojson }}{% endif %}</pre>
   </div>
 </section>
 
-{# ─── Build tab (Assurance) — NEW: "was the pass earned honestly?" ─────────
-   Study-spine reorg (spec §3.8): model-build loop provenance from
-   `.pbg/loop/<study>.json` (viva_superpowers.loop_state) — locked-tests
-   hash, reopen trail, iteration history, state/outcome. Filled client-side
-   by _loadBuild (dispatched from _setStudyTab('build')) via GET
-   /api/study-loop-state (lib.loop_provenance_views). GRACEFUL empty state
-   when a study was never run through /viva-model-build — a one-line note,
-   never an error. #}
-<section class="study-tab-panel" data-kind="build" id="panel-build" hidden>
-  <h2>Build</h2>
-  <p class="muted" style="margin:0 0 12px 0"><strong>Was it earned?</strong> The agentic model-building loop that iterated the model to clear the bar — the draft, the frozen tests, the iteration-by-iteration trajectory, and the result (or an honest give-up).</p>
 
-  <div id="build-loop-state"><div class="viv-loading"><span class="viv-loading-spin" aria-hidden="true"></span><span>Loading loop provenance…</span></div></div>
-</section>
-
+{# ─── Decide tab (Decision): verdict + plan & assumptions + evidence rollup ── #}
 <section class="study-tab-panel" data-kind="conclusions" id="panel-conclusions" hidden>
+
+  {# ── Plan & lifecycle stepper ─────────────────────────────────────────────
+     The study's position along its lifecycle plan — Plan → Execution → Evidence
+     → Quality → Decision → Release → Implementation — with "you are here" on the
+     active gate. Server-rendered from gate_ladder (build_gate_ladder: the six
+     gates relabeled from the design/simulation/evaluation/gate/review axes), each
+     dot colored by its worst (authored-vs-computed) state. This is the plan view
+     the Decide tab leads with; the full per-axis rows live in the Audit tab. #}
+  {% if gate_ladder %}
+  {% set _all_done = (gate_ladder | selectattr('current') | list | length) == 0 %}
+  <div class="overview-section decide-lifecycle">
+    <h2 class="overview-label">Plan &amp; lifecycle</h2>
+    <div class="status-stepper">
+      {% for g in gate_ladder %}
+      <span class="status-step {% if g.state in ['passed','waived'] %}set{% endif %} gate-status-{{ g.state }}{% if g.current %} gate-current{% endif %}">
+        <span class="dot"></span>{{ g.number }} · {{ g.name }}
+        {% if g.authored_value %}<span class="step-val">{{ g.authored_value }}</span>{% endif %}
+        {% if g.current %}<span class="gate-current-tag">you are here</span>{% endif %}
+      </span>
+      {% endfor %}
+      {# Terminal: when every gate is done the study is released → implementation. #}
+      <span class="status-step {% if _all_done %}set{% endif %}">
+        <span class="dot"></span>Implementation{% if _all_done %} <span class="step-val">complete</span>{% endif %}
+      </span>
+    </div>
+  </div>
+  {% endif %}
+
+  {# Readiness gaps now live ONLY at the top of the Audit tab (#audit-readiness);
+     the Decide tab no longer duplicates that block. #}
 
   {# v4 narrative-spine: conclusion_verdicts is a 3-track verdict block
      the dnaa investigation evolved — regression_compatibility (does code
@@ -1749,6 +1822,31 @@ cites:   {{ b.cites|tojson }}{% endif %}</pre>
         </label>
       </div>
     </div>
+
+    {# ── Computed gate verdict (the evaluation the conclusion rests on) ──
+       The coded gate_evaluator's result from the behavior-test outcomes, with a
+       code-vs-authored divergence chip when study.computed_gate_verdict.diverges_from_authored
+       — surfaced here in Decide (its appropriate home) rather than the header. #}
+    {% if study.computed_gate_verdict %}
+    {% set _cgv = study.computed_gate_verdict %}
+    <div class="decide-section" style="margin-top:18px">
+      <h3 class="overview-label">Computed gate verdict</h3>
+      <p class="muted" style="margin:0 0 8px 0;font-size:0.88em">The coded gate
+        evaluator's result from the behavior-test outcomes — the evaluation the
+        conclusion rests on.</p>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <span class="gate-status-{{ _cgv.result }}" style="padding:2px 12px;border-radius:9999px;font-weight:700;font-size:0.85em">{{ _cgv.result or 'pending' }}</span>
+        {% if _cgv.evaluated_by %}<span class="muted small">evaluated by {{ _cgv.evaluated_by }}</span>{% endif %}
+        {% if _cgv.counts %}<span class="muted small">{{ _cgv.counts.pass }}/{{ _cgv.counts.total }} passed{% if _cgv.counts.fail %} · {{ _cgv.counts.fail }} failed{% endif %}{% if _cgv.counts.skip %} · {{ _cgv.counts.skip }} skipped{% endif %}</span>{% endif %}
+      </div>
+      {% if _cgv.diverges_from_authored %}
+      <div class="gate-divergence-chip" title="The coded gate evaluator disagrees with the authored gate_status — an audit signal worth never hiding."
+           style="margin-top:8px;display:inline-block;padding:4px 12px;background:#fef3c7;border:1px solid #f59e0b;border-radius:6px;color:#92400e;font-size:0.85em;font-weight:600">
+        ⚠ gate drift — code: <code>{{ _cgv.result }}</code> · authored: <code>{{ study.gate_status or '—' }}</code>
+      </div>
+      {% endif %}
+    </div>
+    {% endif %}
 
     {% if _is_v3 %}
     {# ── Conclusion logic (gate decision) ───────────────────────────── #}
@@ -1879,7 +1977,7 @@ cites:   {{ b.cites|tojson }}{% endif %}</pre>
         — <span style="color:#065f46;font-weight:600">{{ _roll.PASS }} PASS</span> ·
         <span style="color:#991b1b;font-weight:600">{{ _roll.FAIL }} FAIL</span>{% if _roll.PARTIAL %} · <span style="color:#92400e;font-weight:600">{{ _roll.PARTIAL }} partial</span>{% endif %}.
         Per-test outcomes (measured value · evaluator · band) are canonical on the
-        <a onclick="_setStudyTab('tests')" style="cursor:pointer;color:#3b82f6;text-decoration:underline">Tests tab →</a>.
+        <a onclick="_setStudyTab('audit')" style="cursor:pointer;color:#3b82f6;text-decoration:underline">Tests (in Audit) →</a>.
       </p>
       {% endif %}
     </div>
@@ -2307,6 +2405,7 @@ window._seedFollowupProposal = _seedFollowupProposal;
 <script src="/composite-card.js"></script>
 <script src="/checklist-select.js"></script>
 <script src="/progress-track.js"></script>
+<script src="/comparison-view.js"></script>
 <script src="/study-detail.js"></script>
 <script>
 // Re-assert the refresh-aware seed handlers AFTER study-detail.js (which
@@ -2333,6 +2432,13 @@ window._seedFollowupProposal = _seedFollowupProposal;
   // run buttons in a published read-only snapshot (reproducible-rerun-spine
   // Task 4 / G2: both equally inert with no live backend to launch against).
   if (window.__DASH_CONFIG__ && window.__DASH_CONFIG__.mode === "snapshot") {
+    // The study-detail shell does NOT load walkthrough.js (which sets this on
+    // the main SPA), so set body.snapshot here. Without it every snapshot check
+    // on this page reads false — most visibly the inline bigraph-loom embed,
+    // which then mounts in LIVE mode (?id=&live=1) and hangs forever fetching
+    // /api/composite-state?ref=… against a backend the static bundle doesn't
+    // have, instead of the baked static /api/composite-state/<id>.json.
+    document.body.classList.add("snapshot");
     var reproduceBtn = document.getElementById("study-reproduce");
     if (reproduceBtn) reproduceBtn.style.display = "none";
     var runCurrentBtn = document.getElementById("study-run-current-spec");

@@ -8,8 +8,8 @@ Returns (response_dict, status_code). File side-effects only — no HTTP,
 no server imports, no workstream/git operations.
 
 The two study _for_test seams (set_study_objective / set_study_narrative)
-are moved here verbatim from server.py. The server keeps name-shims for
-backward compatibility with test imports.
+are moved here verbatim from server.py. The tests and the FastAPI routes import
+these builders from here; ``server.py`` no longer has the seams.
 """
 from __future__ import annotations
 
@@ -245,7 +245,7 @@ def set_study_objective(ws_root: Path, body: dict) -> tuple[dict, int]:
     text = body.get("text") or ""
     if not name:
         return {"error": "missing study"}, 400
-    sf = ws_root / "studies" / name / "study.yaml"
+    sf = _study_spec_lib.study_spec_path(ws_root, name)
     if not sf.is_file():
         return {"error": "study not found"}, 404
     spec: dict = yaml.safe_load(sf.read_text(encoding="utf-8")) or {}
@@ -298,7 +298,7 @@ def set_study_narrative(ws_root: Path, body: dict) -> tuple[dict, int]:
                 ),
             }, 400
 
-    sf = ws_root / "studies" / name / "study.yaml"
+    sf = _study_spec_lib.study_spec_path(ws_root, name)
     if not sf.is_file():
         return {"error": "study not found"}, 404
 

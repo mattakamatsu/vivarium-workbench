@@ -60,6 +60,7 @@ from vivarium_workbench.lib import remote_run_views as _remote_run_views
 from vivarium_workbench.lib import remote_analysis_figures as _remote_analysis_figures
 from vivarium_workbench.lib import auth_views as _auth_views
 from vivarium_workbench.lib import ai_auth as _ai_auth
+from vivarium_workbench.lib import chat_limits as _chat_limits
 from vivarium_workbench.lib import claude_cli as _claude_cli
 from vivarium_workbench.lib import claude_mcp as _claude_mcp
 from vivarium_workbench.lib import ai_views as _ai_views
@@ -200,6 +201,7 @@ from vivarium_workbench.lib.models import (
     SavedVisualizationsPayload,
     SimRow,
     SimulationsPayload,
+    StructuredResourcesPayload,
     RemoteSourceState,
     ProvenanceManifest,
     RemoteHealth,
@@ -237,6 +239,7 @@ from vivarium_workbench.lib.models import (
     StudyCreateFromRunBody,
     StudyRenameBody,
     ProposedInputDecisionBody,
+    ResolveDecisionBody,
     StudySeedFollowupBody,
     # Batch 21: request-body models for investigation scaffold mutations
     InvestigationCreateRequest,
@@ -390,6 +393,7 @@ from vivarium_workbench.lib.models import (
 )
 from investigation_contracts import FindingCreateBody, EvidenceCreateBody, DecisionCreateBody, ConclusionCreateBody
 from vivarium_workbench.lib.catalog import build_catalog
+from vivarium_workbench.lib.structured_resources import load_structured_resources
 from vivarium_workbench.lib.registry import build_registry
 from vivarium_workbench.lib.visualization_classes import list_visualization_classes
 from vivarium_workbench.lib.study_charts import build_study_charts_payload
@@ -754,6 +758,25 @@ def create_app() -> FastAPI:
         # act on the session even on its FIRST request — before the id round-trips.
         session_key = existing or session_registry.mint_key()
         request.state.session_key = session_key
+        # URL-addressable workspace: a `?workspace=<name>` query param binds this
+        # session to the named catalog workspace, taking PRECEDENCE over whatever
+        # the cookie/registry last held. This makes every workbench URL
+        # self-describing: a bookmarked / shared / reloaded `/?workspace=<name>`
+        # link always restores THAT workspace, even after another tab switched the
+        # shared cookie. Unknown/ambiguous names fall through to the normal
+        # cookie/default resolution (harmless). See docs/session-binding.md §11.
+        ws_param = request.query_params.get("workspace")
+        if ws_param:
+            try:
+                from vivarium_workbench.lib import source_switch_views
+
+                _res, _st = source_switch_views.source_switch(
+                    {"name": ws_param}, switch_active=False
+                )
+                if _st == 200:
+                    session_registry.rebind(session_key, _res["source"]["path"])
+            except Exception:
+                pass  # resolution failure must never break request routing
         ctx = workspace_context.resolve(session_key)
         token = _root.set_request_workspace_root(ctx.ws_root)
         try:
@@ -846,15 +869,18 @@ def create_app() -> FastAPI:
     @app.get(
         "/api/server-version",
         tags=["System"],
-        summary="Served-tree git revision + package version (skew detection)",
+        summary="Served-tree git revision + package version + boot id",
     )
     def server_version() -> dict[str, str]:
-        """``{"git_rev": "<short sha>", "version": "<package version>"}``.
+        """``{"git_rev": "<short sha>", "version": "<package version>", "boot_id": "<hex>"}``.
 
         The git rev comes from the served tree (this package's source checkout);
-        both fields fall back to ``"unknown"`` when git is unavailable. Read-only
-        and dependency-light so the ``/viva-*`` skills can detect skill<->server
-        skew (it stays available in readonly mode).
+        git_rev/version fall back to ``"unknown"`` when git is unavailable.
+        ``boot_id`` is a per-process uuid that changes on every restart — the SPA
+        (``static/server-reload.js``) polls it to offer a reload when the server
+        it loaded against has been replaced. Read-only and dependency-light so the
+        ``/viva-*`` skills can detect skill<->server skew (stays available in
+        readonly mode).
         """
         from vivarium_workbench.lib.server_version import server_version as _sv
         return _sv()
@@ -1032,7 +1058,7 @@ def create_app() -> FastAPI:
         """Per-study charts (mirrors the stdlib /api/study-charts/<slug>).
 
         Library-backed via ``lib.study_charts.build_study_charts_payload`` — the
-        single implementation the stdlib handler now forwards to. Charts are
+        single implementation. Charts are
         polymorphic: ``live`` charts carry inline SVG, ``static`` / ``declared``
         charts carry an image data-URI plus a freshness badge (see ChartPayload).
         """
@@ -1068,6 +1094,7 @@ def create_app() -> FastAPI:
     def investigation_report(
         slug: str,
         download: int = 0,
+        format: str = "html",
         ws: Path = Depends(get_workspace),
     ) -> Response:
         """Render one investigation to a single self-contained HTML document.
@@ -1075,12 +1102,16 @@ def create_app() -> FastAPI:
         Deterministic and data-only: every panel is read from existing
         ``investigation.yaml`` / ``study.yaml`` / loop-trajectory JSON (no model
         call, no invented prose). ``?download=1`` sets a ``Content-Disposition``
-        so the browser saves the file. Library-backed via
+        so the browser saves the file. ``?format=pdf`` renders that same HTML to a
+        PDF via headless Chromium (Playwright, the ``loom-render`` extra) and
+        always downloads. Library-backed via
         ``lib.investigation_report.build_report_data`` + ``render_html``.
         """
         from vivarium_workbench.lib.investigation_report import (
             build_report_data,
             render_html,
+            render_report_pdf,
+            ReportPdfError,
             _find_plotly_js,
             _has_interactive_figures,
         )
@@ -1097,6 +1128,17 @@ def create_app() -> FastAPI:
         # render_investigation_report; image/SVG-only reports stay lean.
         plotly_js = _find_plotly_js(ws) if _has_interactive_figures(data) else None
         html = render_html(data, plotly_js)
+        if (format or "html").lower() == "pdf":
+            try:
+                pdf = render_report_pdf(html)
+            except ReportPdfError as e:
+                # 503: the server can't produce a PDF right now (missing Playwright
+                # / Chromium). Plain-text body carries the install guidance.
+                return Response(content=str(e), status_code=503, media_type="text/plain")
+            return Response(
+                content=pdf, media_type="application/pdf",
+                headers={"Content-Disposition": f'attachment; filename="investigation-{slug}.pdf"'},
+            )
         headers = None
         if download:
             headers = {"Content-Disposition": f'attachment; filename="investigation-{slug}.html"'}
@@ -1136,8 +1178,7 @@ def create_app() -> FastAPI:
         failures — returns an empty ``classes`` list rather than 500.
 
         Library-backed via ``lib.visualization_classes.list_visualization_classes``
-        — the single implementation the stdlib ``_visualization_classes_data``
-        now forwards to.
+        — the single implementation.
         """
         result = list_visualization_classes(ws)
         return VisualizationClassesPayload(
@@ -1282,8 +1323,7 @@ def create_app() -> FastAPI:
         server's import state.  The response is cached for 30 s; ``?refresh=1``
         bypasses that cache (used right after authoring a new process/composite).
 
-        Library-backed via ``lib.registry.build_registry`` — the single
-        implementation the stdlib ``_get_registry_data`` now forwards to.
+        Library-backed via ``lib.registry.build_registry`` — the single implementation.
         """
         return RegistryPayload.model_validate(build_registry(ws, bypass_cache=refresh))
 
@@ -1299,7 +1339,8 @@ def create_app() -> FastAPI:
         from `.pbg/loom-layouts/<id>__<mode>.json`; `{}` if none."""
         import json as _json, re as _re
         safe = _re.sub(r"[^A-Za-z0-9._-]+", "_", str(id))
-        p = ws / ".pbg" / "loom-layouts" / f"{safe}__{mode}.json"
+        safe_mode = _re.sub(r"[^A-Za-z0-9._-]+", "_", str(mode))  # a file-name part, like ``id``
+        p = ws / ".pbg" / "loom-layouts" / f"{safe}__{safe_mode}.json"
         if p.exists():
             try:
                 return {"positions": _json.loads(p.read_text())}
@@ -1327,7 +1368,8 @@ def create_app() -> FastAPI:
         safe = _re.sub(r"[^A-Za-z0-9._-]+", "_", cid)
         d = ws / ".pbg" / "loom-layouts"
         d.mkdir(parents=True, exist_ok=True)
-        (d / f"{safe}__{mode}.json").write_text(_json.dumps(positions))
+        safe_mode = _re.sub(r"[^A-Za-z0-9._-]+", "_", mode)  # a file-name part, like ``id``
+        (d / f"{safe}__{safe_mode}.json").write_text(_json.dumps(positions))
         return {"ok": True}
 
     @app.get(
@@ -1396,7 +1438,8 @@ def create_app() -> FastAPI:
         mode = str(view.get("mode", "hierarchy"))
         ld = ws / ".pbg" / "loom-layouts"
         ld.mkdir(parents=True, exist_ok=True)
-        (ld / f"{safe}__{mode}.json").write_text(_json.dumps(view.get("positions", {}) or {}))
+        safe_mode = _re.sub(r"[^A-Za-z0-9._-]+", "_", mode)  # a file-name part, like ``id``
+        (ld / f"{safe}__{safe_mode}.json").write_text(_json.dumps(view.get("positions", {}) or {}))
         # (3) mirror into the git-tracked committed view if one exists. Alias:
         # bridge the static <-> generator id forms of a figure composite.
         aliases = [cid]
@@ -1426,6 +1469,27 @@ def create_app() -> FastAPI:
             kicked = _figs.kick_figure_build(ws, committed.parent.parent)  # <inv>/loom-views -> <inv>
         return {"ok": True, "committed": str(committed.relative_to(ws)) if committed else None,
                 "figure_build_kicked": kicked}
+
+    @app.post(
+        "/api/find-candidates",
+        tags=["Registry & catalog"],
+        summary="Find registered processes/steps whose ports match a face",
+    )
+    def find_candidates_route(
+        payload: dict = Body(default={}), ws: Path = Depends(get_workspace)
+    ) -> dict:
+        """Given a target face ``{inputs, outputs}`` (port-name -> schema), rank
+        the workspace's registered processes whose ports match it. Runs in the
+        warm env-worker (catalog-class: it instantiates every process)."""
+        from vivarium_workbench.lib.env_worker_pool import get_pool
+        inputs = payload.get("inputs")
+        outputs = payload.get("outputs")
+        try:
+            return get_pool().call(ws, "find_candidates", {
+                "inputs": inputs if isinstance(inputs, dict) else {},
+                "outputs": outputs if isinstance(outputs, dict) else {}})
+        except Exception as e:  # noqa: BLE001
+            return {"status": "error", "error": str(e), "candidates": []}
 
     @app.post(
         "/api/registry/run-process",
@@ -1754,6 +1818,40 @@ def create_app() -> FastAPI:
                 _degraded_result(id, e, kind=kind)
             )
 
+    @app.get(
+        "/api/composite-contract-audit",
+        tags=["Composites"],
+        summary="Real composite-level contract audit (per-process roll-up + wiring)",
+    )
+    def composite_contract_audit(
+        id: str,
+        overrides: str = "{}",
+        ws: Path = Depends(get_workspace),
+    ) -> dict:
+        """Audit a composite's contracts for real (not the coreless
+        ``{"status":"unavailable"}`` stub the Composites list carries).
+
+        Runs in the warm env-worker — which builds the composite's core + a live
+        ``Composite`` — and rolls up: Phase 1 the per-process contract audit of
+        every process the composite instantiates, Phase 2 a wiring/interface
+        audit (do processes sharing a store agree on its type + units). Returns
+        ``{status, grade, n_processes, processes:[...], wiring:{status,findings}}``.
+        Lazy / on-demand (the card's "§ Contract" panel calls it on open), so the
+        fast Composites-tab list never pays the per-composite core build. A build
+        failure or unknown id degrades to ``{"status":"unavailable","notice":…}``;
+        never 500s."""
+        try:
+            ov = json.loads(overrides) if overrides else {}
+        except (json.JSONDecodeError, TypeError):
+            ov = {}
+        if not isinstance(ov, dict):
+            ov = {}
+        from vivarium_workbench.lib.env_worker_pool import get_pool
+        try:
+            return get_pool().call(ws, "composite_contract_audit", {"ref": id, "overrides": ov})
+        except Exception as e:  # noqa: BLE001
+            return {"id": id, "status": "unavailable", "notice": f"audit worker error: {e}"}
+
     @app.post(
         "/api/composite-config-translate",
         tags=["Composites"],
@@ -1985,10 +2083,31 @@ def create_app() -> FastAPI:
         state (imports / pyproject / venv presence).  Best-effort: venv/
         pyproject probes swallow errors — the route never returns 500.
 
-        Library-backed via ``lib.catalog.build_catalog`` — the single
-        implementation the stdlib ``_catalog_data`` now forwards to.
+        Library-backed via ``lib.catalog.build_catalog`` — the single implementation.
         """
         return CatalogPayload.model_validate(build_catalog(ws))
+
+    @app.get(
+        "/api/structured-resources",
+        response_model=StructuredResourcesPayload,
+        tags=["Registry & catalog"],
+        summary="Curated structured scientific resources for this workspace",
+    )
+    def structured_resources(
+        ws: Path = Depends(get_workspace),
+    ) -> StructuredResourcesPayload:
+        """A workspace's ``structured_resources`` vg_data manifest, grouped by
+        resource ``type`` plus a ``paper-reference`` lookup by id (so the
+        Resources tab cross-links each ``references: [id]`` to its citation card).
+
+        ``available`` is ``False`` when the workspace ships no manifest — the tab
+        stays hidden.  Best-effort via ``lib.structured_resources`` (a missing or
+        malformed file yields an empty/unavailable payload, never a 500).
+        """
+        data = load_structured_resources(ws)
+        if not data:
+            return StructuredResourcesPayload(available=False)
+        return StructuredResourcesPayload.model_validate({**data, "available": True})
 
     @app.get(
         "/api/module-import-diagnostics",
@@ -2965,6 +3084,21 @@ def create_app() -> FastAPI:
         dynamic endpoints) rather than a typed response_model. 404 when the
         investigation.yaml is absent."""
         body, status = _ig_views.build_investigation_graph(ws, investigation)
+        return JSONResponse(status_code=status, content=body)
+
+    @app.get(
+        "/api/argument-overlay",
+        tags=["Data, inputs & references"],
+        summary="Argument graph + ordered narrative + audit gaps for an investigation",
+    )
+    def argument_overlay(investigation: str = "", ws: Path = Depends(get_workspace)):
+        """The RFC-0005 Argument/Narrative projection for one investigation: the
+        derived Claim graph (claims + epistemic edges), the ordered narrative, and
+        the audit gaps (unsupported transitions, each with a candidate follow-up).
+        Dynamic/nested payload -> passthrough JSONResponse. 404 when the
+        investigation.yaml is absent; an empty ``available: false`` payload (200)
+        when the viva_superpowers derivation layer isn't importable."""
+        body, status = _ig_views.build_argument_overlay(ws, investigation)
         return JSONResponse(status_code=status, content=body)
 
     @app.get(
@@ -4257,6 +4391,18 @@ def create_app() -> FastAPI:
         except _static_serving.AssetTraversal:
             return Response(status_code=403)
         name = rel or "index.html"
+        # Missing loom bundle (deleted/moved editable source under a long-lived
+        # server, or a build that never vendored _dist): the HTML entry would
+        # otherwise 404 with an empty body, leaving the composite-card embed a
+        # blank iframe pane. Serve a visible, actionable error page IN the iframe
+        # instead (503 — the body still renders in a frame). Asset requests
+        # (.js/.css) keep the bare 404.
+        if name.endswith(".html") and not target.is_file():
+            return Response(
+                content=_static_serving.loom_bundle_missing_html(),
+                status_code=503,
+                headers={"Content-Type": "text/html", "Cache-Control": "no-store"},
+            )
         # root_path is set only when the middleware STRIPPED the prefix. The ALB
         # also routes /bigraph-loom/* here UNPREFIXED (no root_path), so fall back
         # to the prefix the server was configured with.
@@ -4777,6 +4923,30 @@ def create_app() -> FastAPI:
         ``{ok: true, item_id, kind, status, ...}`` on success.
         """
         body, status = _lifecycle_mut.decide_proposed_input(ws, req.model_dump())
+        if status != 200:
+            return JSONResponse(status_code=status, content=body)
+        return body
+
+    @app.post(
+        "/api/investigation-decision-resolve",
+        tags=["Investigations"],
+        summary="Resolve an open expert decision",
+    )
+    def investigation_decision_resolve(
+        req: ResolveDecisionBody,
+        ws: Path = Depends(get_workspace),
+    ) -> dict:
+        """Move ``executive.decisions_needed[index]`` into
+        ``executive.decisions_resolved`` with the expert's resolution note.
+
+        Body: ``{investigation, index, resolution, question?}``. 400 when
+        required fields are missing/malformed; 404 when the investigation.yaml,
+        the executive block, or the index is not found; 409 when an optional
+        ``question`` no longer matches the entry at ``index`` (the list shifted
+        under a concurrent resolve); 200 ``{ok: true, index, resolved,
+        remaining}`` on success.
+        """
+        body, status = _lifecycle_mut.resolve_decision(ws, req.model_dump())
         if status != 200:
             return JSONResponse(status_code=status, content=body)
         return body
@@ -7704,7 +7874,12 @@ def create_app() -> FastAPI:
         _ai_auth.require_chat()
         from vivarium_workbench.lib import ai_chat   # needs the [chat] extra
         mode, session = _ai_scope(request)
-        turn = ai_chat.prepare_turn(request.app, body, ws, mode, session)
+        release = _chat_limits.claim_turn(mode == "memory")      # 429 here, before any streaming (or client) exists
+        try:
+            turn = ai_chat.prepare_turn(request.app, body, ws, mode, session)
+        except BaseException:
+            release()
+            raise
 
         async def frames():
             async for frame in turn.frames():
@@ -7713,7 +7888,7 @@ def create_app() -> FastAPI:
         # `Content-Encoding: identity` opts out of GZipMiddleware, which would
         # otherwise buffer small NDJSON chunks and stall the live token stream.
         return StreamingResponse(
-            frames(), media_type="application/x-ndjson",
+            _chat_limits.Held(frames(), release), media_type="application/x-ndjson",
             headers={"Cache-Control": "no-store", "Content-Encoding": "identity",
                      "X-Accel-Buffering": "no"})
 

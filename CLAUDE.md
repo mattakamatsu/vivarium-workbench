@@ -57,6 +57,13 @@ vivarium-workbench-publish --workspace /path/to/workspace --out /tmp/bundle
 # One-shot legacy migration (investigations/<name>/spec.yaml → studies/, v2→v3)
 vivarium-workbench migrate-investigations --workspace /path/to/ws [--dry-run]
 
+# Rename deprecated study fields to their canonical names, driven by the
+# workspace's own .pbg/schemas/study.schema.json (deprecated + x-replaced-by).
+# Only provably-safe 1:1 renames are applied (format-preserving, conflict-guarded,
+# idempotent); the status collapse and other value-aware changes are reported, not
+# applied. Run --dry-run first to see the plan.
+vivarium-workbench migrate-fields --workspace /path/to/ws [--dry-run]
+
 # Diagnose stale framework deps (opaque ImportError on boot / blank Audit+Build tabs)
 vivarium-workbench doctor          # exits non-zero if process-bigraph/viva-superpowers are stale
 
@@ -76,7 +83,7 @@ will run it. Note `bigraph-loom` and `pbg-superpowers` are direct git/path deps.
 ### HTTP server (`vivarium_workbench/api/app.py`, FastAPI)
 The dashboard is served by a **FastAPI app** under uvicorn: `vivarium-workbench
 serve` → `cli.py` → `lib/startup.serve_fastapi` → `uvicorn.run(app, ...)`. All
-~178 `/api/*` routes (read and write), static/SPA serving, and the SSE stream are
+~257 `/api/*` routes (read and write), static/SPA serving, and the SSE stream are
 defined in `api/app.py` via `@app.get`/`@app.post` decorators; each backs onto a
 `lib/` function. Non-GET routes are guarded by the CSRF/origin middleware (see
 below). When adding an endpoint: add the route in `api/app.py`, put the real logic
@@ -110,7 +117,7 @@ Each module owns one concern and is independently testable. Key ones:
   simulation run subsystem (see below).
 - `single_study_report.py` (~2.4k lines), `study_charts.py`, `report.py`,
   `comparative_viz.py` — rendering studies/investigations to HTML and charts.
-- `investigations.py` (~1.8k lines), `simulations_index.py`, `study_seed.py`,
+- `investigations.py` (~2.1k lines), `simulations_index.py`, `study_seed.py`,
   `scaffold_yaml.py` — investigation/study data model, scaffolding, and gating.
 - `github_auth.py` — GitHub device-flow auth for the Branches tab.
 - `spec_migration.py` / `investigation_migrate.py` — schema version migrations.

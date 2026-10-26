@@ -11,6 +11,7 @@ import warnings
 from pathlib import Path
 
 import yaml
+import psutil
 
 
 def _pick_free_port() -> int:
@@ -31,39 +32,21 @@ def _workspace_name(workspace: Path) -> str:
 
 
 def _warn_if_loom_dist_stale() -> None:
-    """Warn when the built loom bundle is missing or older than its source.
+    """Ensure the loom viewer bundle is available before serving, building or
+    resolving a fallback when needed.
 
-    `vivarium_workbench/loom/_dist` is a gitignored build artifact. On an editable
-    / source checkout, pulling loom source changes does NOT rebuild it, so the
-    server silently keeps serving the OLD bundle — the only symptom is a stale
-    loom (e.g. a new render flag doing nothing). Surface it loudly at startup so
-    the fix (`scripts/build_loom.sh` + restart) is obvious. Best-effort; a wheel
-    install ships only `_dist` (no `src`), so this never false-warns there.
+    `vivarium_workbench/loom/_dist` is a gitignored build artifact (built by
+    `scripts/build_loom.sh`, baked into wheels by hatch_build.py). A source
+    checkout or git worktree may not have it locally — which showed as the
+    "viewer bundle is missing" card. `loom_assets.ensure_built()` now heals that
+    at startup: it reuses a fresh vendored build, inherits a git worktree's MAIN
+    checkout bundle, rebuilds a stale one, or builds a standalone source checkout
+    (when Node is present) — degrading gracefully (a warning, not a crash) only
+    when genuinely impossible. Best-effort; a wheel install ships `_dist`.
     """
     try:
-        from vivarium_workbench.loom_assets import asset_dir
-        dist = asset_dir()
-        src = dist.parent / "src"
-        if not dist.is_dir():
-            print("warning: loom bundle (loom/_dist) is missing — run "
-                  "scripts/build_loom.sh, or the Explorer / render-loom will 404.",
-                  file=sys.stderr)
-            return
-        if not src.is_dir():
-            return  # a wheel install: no source tree to compare against
-        def _newest(p: Path) -> float:
-            m = 0.0
-            for f in p.rglob("*"):
-                if f.is_file():
-                    try:
-                        m = max(m, f.stat().st_mtime)
-                    except OSError:
-                        pass
-            return m
-        if _newest(src) > _newest(dist) + 1:
-            print("warning: loom/_dist is OLDER than loom/src — the served loom "
-                  "bundle is stale. Rebuild it (scripts/build_loom.sh) and restart "
-                  "so renderer changes take effect.", file=sys.stderr)
+        from vivarium_workbench import loom_assets
+        loom_assets.ensure_built(require=False)
     except Exception:
         pass
 
@@ -101,6 +84,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     if getattr(args, "trust_proxy", False):
         os.environ["VIVARIUM_WORKBENCH_TRUST_PROXY"] = "1"
+
+    if getattr(args, "enable_run_command", False):
+        os.environ["VIVARIUM_WORKBENCH_ENABLE_RUN_COMMAND"] = "1"
 
     if backend_url:
         os.environ["VIVARIUM_WORKBENCH_BACKEND_BASE_URL"] = args.backend_base_url
@@ -273,6 +259,15 @@ def cmd_migrate_studies(args: argparse.Namespace) -> int:
     result = migrate_studies(ws, dry_run=args.dry_run)
     print(json.dumps(result, indent=2))
     return 0
+
+
+def cmd_migrate_fields(args: argparse.Namespace) -> int:
+    """CLI handler for the migrate-fields subcommand."""
+    from vivarium_workbench.lib.field_migrate import migrate_fields
+    ws = Path(args.workspace).resolve()
+    result = migrate_fields(ws, dry_run=args.dry_run)
+    print(json.dumps(result, indent=2))
+    return 1 if result["errors"] else 0
 
 
 def cmd_migrate_artifacts(args: argparse.Namespace) -> int:
@@ -635,6 +630,28 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     print(dep_doctor.format_report())
     return 1 if dep_doctor.problems() else 0
+
+
+def cmd_workspace_trust(args: argparse.Namespace) -> int:
+    """List the workspaces trusted to run chat commands, or revoke one (docs/ai-chat.md, "Running commands")."""
+    import os as _os
+
+    from vivarium_workbench.lib import user_state
+
+    if args.revoke:
+        real = _os.path.realpath(args.revoke)
+        if user_state.revoke_trust(real):
+            print(f"revoked: {real}")
+            return 0
+        print(f"not trusted (nothing to revoke): {real}", file=sys.stderr)
+        return 1
+    trusted = user_state.list_trusted()
+    if not trusted:
+        print(f"No workspace is trusted to run commands ({user_state.config_dir()}).")
+        return 0
+    for e in trusted:
+        print(f"{e['path']}\t(trusted {e['at']})")
+    return 0
 
 
 def cmd_smoke(args: argparse.Namespace) -> int:
@@ -1047,19 +1064,15 @@ def _server_pid(ws: Path) -> int | None:
     except (OSError, ValueError):
         return None
 
-
+# C.M. 261014: Process checking updated to use psutil so that it will
+# work on Windows as well as Unix type systems.
 def _pid_alive(pid: int | None) -> bool:
     if not pid:
         return False
     try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # alive, owned by another user
+        return psutil.pid_exists(int(pid))
     except (OSError, ValueError):
         return False
-    return True
 
 
 def _http_ok(url: str, timeout: float = 1.0) -> bool:
@@ -1292,6 +1305,11 @@ def cmd_render_loom(args: argparse.Namespace) -> int:
         opts = {
             "style": getattr(args, "style", None) or loom_cfg.get("style"),
             "layout": getattr(args, "layout", None) or loom_cfg.get("layout"),
+            # Semantic-detail floor for the process cards (ports / types / config
+            # / contract / full). `contract` surfaces each process's description,
+            # governing equation(s) and symbol legend in the saved figure — the
+            # rich "model card". Unset = the live ports tier (name + typed ports).
+            "detail": getattr(args, "detail", None) or loom_cfg.get("detail"),
             # store_true CLI flags force the option ON for every study; absent,
             # the per-study loom.<key> decides. (There's no CLI way to force OFF
             # a study that opts in — same one-way precedence as --style.)
@@ -1319,7 +1337,7 @@ def cmd_render_loom(args: argparse.Namespace) -> int:
             viewport={"width": int(args.width), "height": int(args.height)},
             device_scale_factor=float(args.device_scale))
         for slug, comp, opts in jobs:
-            out = wp.studies / slug / "viz" / "model-loom.png"
+            out = wp.study_dir(slug) / "viz" / "model-loom.png"
             loom_url = (f"{url}/bigraph-loom/?id={quote(comp)}"
                         "&tabs=explore,document&nopersist=1")
             # Render style (--style / loom.style), e.g. ?style=minimal.
@@ -1350,6 +1368,12 @@ def cmd_render_loom(args: argparse.Namespace) -> int:
             # process address, keeping names / types / equation / config / wires.
             if opts["figure"]:
                 loom_url += "&figure=1"
+            # Detail floor (--detail / loom.detail): pin how much of each process
+            # card renders. `contract` is the rich model card (description +
+            # governing equations + symbol legend + config). The layout reserves
+            # the card's real footprint at this detail, so stores don't overlap.
+            if opts["detail"]:
+                loom_url += f"&detail={quote(str(opts['detail']))}"
             try:
                 page.goto(loom_url, wait_until="domcontentloaded", timeout=60_000)
                 page.wait_for_selector(".react-flow__node", timeout=40_000)
@@ -1386,6 +1410,13 @@ def main(argv: list[str] | None = None) -> int:
         "--base-path", default="",
         help="Serve under a URL path prefix (e.g. /workbench) for hosting behind a "
              "shared reverse proxy / ALB. Default empty = serve at root.",
+    )
+    p_serve.add_argument(
+        "--enable-run-command", action="store_true",
+        help="Let VivaChat's Claude Code provider ask to run read-only inspection commands (ls, cat, grep, find, "
+             "read-only git ...) in a trusted workspace, each after you approve it on a card (sets "
+             "VIVARIUM_WORKBENCH_ENABLE_RUN_COMMAND=1). Off by default; local servers only, never on a hosted "
+             "deployment. See docs/ai-chat.md.",
     )
     p_serve.add_argument(
         "--trust-proxy", action="store_true",
@@ -1436,6 +1467,14 @@ def main(argv: list[str] | None = None) -> int:
         "doctor", help="Check framework-dependency health (stale process-bigraph / viva-superpowers)")
     p_doctor.set_defaults(func=cmd_doctor)
 
+    p_trust = sub.add_parser(
+        "workspace-trust",
+        help="List the workspaces trusted to run VivaChat commands, or revoke one (stored in your config folder)")
+    trust_what = p_trust.add_mutually_exclusive_group(required=True)
+    trust_what.add_argument("--list", action="store_true", help="Show every trusted workspace")
+    trust_what.add_argument("--revoke", metavar="PATH", help="Stop trusting the workspace at PATH")
+    p_trust.set_defaults(func=cmd_workspace_trust)
+
     p_warm = sub.add_parser(
         "warm-catalog",
         help="Pre-build the Registry + Composites on-disk catalog cache for a "
@@ -1473,6 +1512,17 @@ def main(argv: list[str] | None = None) -> int:
     p_migs.add_argument("--workspace", default=".", help="Path to workspace root (default: cwd)")
     p_migs.add_argument("--dry-run", action="store_true", help="Report what would move without touching disk")
     p_migs.set_defaults(func=cmd_migrate_studies)
+
+    p_migf = sub.add_parser(
+        "migrate-fields",
+        help="Rename deprecated study fields to their canonical names "
+             "(schema-driven, format-preserving, conflict-guarded). "
+             "Idempotent — safe to re-run.",
+    )
+    p_migf.add_argument("--workspace", default=".", help="Path to workspace root (default: cwd)")
+    p_migf.add_argument("--dry-run", action="store_true",
+                        help="Report what would be renamed without touching disk")
+    p_migf.set_defaults(func=cmd_migrate_fields)
 
     p_miga = sub.add_parser(
         "migrate-artifacts",
@@ -1773,6 +1823,13 @@ def main(argv: list[str] | None = None) -> int:
                                     "cards, drop config/symbols/address so name + governing "
                                     "equation lead, and pack the grid tight so the whole figure "
                                     "fits a book page legibly. Best with --layout hierarchy.")
+    p_render_loom.add_argument("--detail", default=None,
+                               choices=["ports", "types", "config", "contract", "full"],
+                               help="Pin the process-card detail floor for ALL studies "
+                                    "(overrides each study.yaml `loom.detail`). 'contract' is the "
+                                    "rich model card: description + governing equation(s) + symbol "
+                                    "legend + config, with the layout reserving the card's real "
+                                    "footprint. Normally set per study via `loom: {detail: contract}`.")
     p_render_loom.add_argument("--style", default=None,
                                help="Force a render style for ALL studies (overrides each "
                                     "study.yaml `loom.style`). 'minimal' = a stripped "

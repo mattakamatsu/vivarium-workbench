@@ -23,7 +23,7 @@ FAILS to run still returns **200** with ``{"ok": False, ...}`` (the run row is
 marked ``failed``).  No ``import server`` here.
 
 The workspace root is threaded explicitly as ``ws_root`` (replacing the server
-``WORKSPACE`` global) so the module stays importable standalone and flip-ready.
+``WORKSPACE`` global) so the module stays importable standalone.
 ``subprocess`` is referenced at module level so tests monkeypatch
 ``investigation_run_one_views.subprocess.run`` and never run a real composite.
 """
@@ -341,9 +341,8 @@ def investigation_run_one(ws_root: Path, body: dict) -> tuple[dict, int]:
             # dashboard's static-file handler can serve it.
             viz_html_resp = {}
             try:
-                payload = json.loads(
-                    result.stdout.split("@@@RESULTS@@@", 1)[1].strip()
-                )
+                from vivarium_workbench.lib.composite_subprocess import parse_results_block
+                payload = parse_results_block(result.stdout)
                 viz_html = payload.get("viz_html") or {}
             except (IndexError, json.JSONDecodeError):
                 viz_html = {}

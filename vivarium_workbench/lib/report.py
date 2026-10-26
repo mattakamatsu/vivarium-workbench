@@ -220,7 +220,10 @@ def _parse_bib_entries(ws_root: Path) -> list[dict]:
             elif ch == "}" and not in_q:
                 depth -= 1
                 buf.append(ch)
-            elif ch == '"':
+            elif ch == '"' and depth == 0:
+                # Only a top-level '"' delimits a value; a '"' inside {…} is literal
+                # (e.g. the LaTeX umlaut \"o), so it must not toggle the quote state —
+                # otherwise every field after an author like E{\"o}rs bleeds together.
                 in_q = not in_q
                 buf.append(ch)
             elif ch == "," and depth == 0 and not in_q:
@@ -255,6 +258,40 @@ def _parse_bib_entries(ws_root: Path) -> list[dict]:
     return entries
 
 
+# Common BibTeX accent commands → the combining diacritic they apply to the next
+# letter, plus the standalone special letters. Lets the references view show
+# "Wołos" / "Szathmáry" / "Dörr" instead of raw LaTeX ("Wo\los", "Szathm\'ary").
+_LATEX_ACCENTS = {
+    '"': "\u0308", "'": "\u0301", "`": "\u0300", "^": "\u0302", "~": "\u0303",
+    "=": "\u0304", ".": "\u0307", "u": "\u0306", "v": "\u030c", "c": "\u0327",
+    "H": "\u030b", "k": "\u0328", "r": "\u030a", "b": "\u0331", "d": "\u0323",
+}
+_LATEX_SPECIAL = {
+    r"\l": "ł", r"\L": "Ł", r"\o": "ø", r"\O": "Ø", r"\ss": "ß", r"\aa": "å",
+    r"\AA": "Å", r"\ae": "æ", r"\AE": "Æ", r"\oe": "œ", r"\OE": "Œ", r"\i": "ı", r"\j": "ȷ",
+}
+
+
+def _delatex(s: str) -> str:
+    """Convert common BibTeX/LaTeX accent escapes to Unicode for display.
+
+    Handles ``\\"o`` → ö, ``\\'a`` → á, ``\\.Z`` → Ż, ``\\k{a}`` / ``\\k a`` → ą,
+    ``\\l`` → ł, ``\\ss`` → ß, etc. A no-op when there is no backslash; recognised
+    patterns only, so plain text and URLs pass through unchanged."""
+    import re
+    import unicodedata
+    if not s or "\\" not in s:
+        return s
+
+    def _acc(m: "re.Match") -> str:
+        return unicodedata.normalize("NFC", m.group(2) + _LATEX_ACCENTS[m.group(1)])
+
+    s = re.sub(r"\\([\"'`^~=.uvcHkrbd])\s*\{?([A-Za-z])\}?", _acc, s)
+    for cmd in sorted(_LATEX_SPECIAL, key=len, reverse=True):
+        s = s.replace(cmd + "{}", _LATEX_SPECIAL[cmd]).replace(cmd, _LATEX_SPECIAL[cmd])
+    return s
+
+
 def _absorb_kv(chunk: str, fields: dict) -> None:
     """Internal: parse a single 'key = {value}' chunk into the fields dict."""
     if "=" not in chunk:
@@ -267,8 +304,9 @@ def _absorb_kv(chunk: str, fields: dict) -> None:
         v = v[1:-1]
     elif v.startswith('"') and v.endswith('"'):
         v = v[1:-1]
-    # Collapse internal braces (e.g. {DnaA} -> DnaA) and whitespace.
+    # Convert LaTeX accents to Unicode, then collapse internal braces + whitespace.
     import re
+    v = _delatex(v)
     v = re.sub(r"\s+", " ", v.replace("{", "").replace("}", "")).strip()
     if k and v:
         fields[k] = v
@@ -482,6 +520,31 @@ def _normalize_asset_urls(html: str) -> str:
     )
 
 
+def _inline_avatar_data_uri(ws_root: Path, rel: str) -> str:
+    """Inline a workspace-relative image (the workspace `avatar:`/`icon:`) as a
+    data URI, so the rail avatar renders the same in the live server and the
+    published static bundle. Returns "" (→ monogram fallback) if the path escapes
+    the workspace, is missing, isn't an image, or is too large (>256 KiB)."""
+    import base64
+    import mimetypes
+    try:
+        root = Path(ws_root).resolve()
+        path = (root / rel).resolve()
+        if root not in path.parents and path != root:
+            return ""
+        if not path.is_file() or path.stat().st_size > 256 * 1024:
+            return ""
+        mime = mimetypes.guess_type(str(path))[0]
+        if not mime:
+            mime = "image/svg+xml" if path.suffix.lower() == ".svg" else ""
+        if not mime.startswith("image/"):
+            return ""
+        b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+        return f"data:{mime};base64,{b64}"
+    except Exception:
+        return ""
+
+
 def render_workspace_report(ws_root: Path | None = None, *, today: str | None = None, base_path: str = "") -> Path:
     """Build <ws_root>/reports/index.html from workspace.yaml + pending branches."""
     ws_root = ws_root or _ws_root()
@@ -574,7 +637,7 @@ def render_workspace_report(ws_root: Path | None = None, *, today: str | None = 
     # panel-dock.js / process-code.js alone would be served stale from the cache.
     _chat_stamp = max(int(_mtime(f)) for f in (
         "chat.js", "chat-core.js", "chat.css", "ai-login.js", "ai-models.js",
-        "panel-dock.js", "process-code.js",
+        "panel-dock.js", "process-code.js", "server-reload.js",
     ))
     asset_version = (
         _mtime("walkthrough.js") + "_" + _mtime("style.css") + "_" + str(_chat_stamp)
@@ -591,6 +654,19 @@ def render_workspace_report(ws_root: Path | None = None, *, today: str | None = 
     # GitHub repository this workspace is associated with (from `git remote
     # origin`) — rendered as a link in the rail header.
     _repo_slug = _detect_github_repo(ws_root)
+    # Per-workspace identity shown in the rail (expanded + collapsed): an optional
+    # profile picture (`avatar:`/`icon:` in workspace.yaml, a URL) and the home
+    # page the workspace name links to (`homepage:` else the GitHub repo). With no
+    # avatar the rail falls back to a name-derived monogram (client-side), which
+    # distinguishes workspaces better than the shared org avatar would.
+    _ws_avatar = str(ws.get("avatar") or ws.get("icon") or "").strip()
+    # A workspace-relative image path (not an http/data URL) is inlined as a data
+    # URI so it renders identically in the live server and the published static
+    # bundle — no extra file-serving/bundling needed. http(s)/data URIs pass through.
+    if _ws_avatar and not _ws_avatar.lower().startswith(("http://", "https://", "data:")):
+        _ws_avatar = _inline_avatar_data_uri(ws_root, _ws_avatar)
+    _ws_home = str(ws.get("homepage") or "").strip() or (
+        f"https://github.com/{_repo_slug}" if _repo_slug else "")
     # Rail-chip subtitle describing the ACTIVE source. A materialized remote
     # build (.../build-cache/sim<id>-<commit>) carries a .viv-build.json with its
     # branch/commit/id (stamped at switch time) and isn't a git repo; a local
@@ -628,6 +704,8 @@ def render_workspace_report(ws_root: Path | None = None, *, today: str | None = 
         workspace_branch=_workspace_subtitle,
         workspace_is_remote=_workspace_is_remote,
         repo_url=(f"https://github.com/{_repo_slug}" if _repo_slug else ""),
+        workspace_avatar=_ws_avatar,
+        workspace_home=_ws_home,
         dashboard_name=dashboard_name,
         dashboard_logo=dashboard_logo,
         active_investigation_name=active_investigation_name,

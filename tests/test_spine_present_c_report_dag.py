@@ -32,9 +32,11 @@ def test_report_renders_verdict_annotated_study_dag():
     assert "#s-" in _TPL
 
 
-def test_report_renders_acceptance_rollup():
-    assert "acceptance-rollup" in _TPL
-    assert "acceptance criteria" in _TPL
+def test_report_no_longer_renders_acceptance_gating_matrix():
+    # The AC gating matrix was removed from the report on request (the
+    # investigation graph stays; spine data is untouched).
+    assert "ac-gating-matrix" not in _TPL
+    assert "acceptance-rollup" not in _TPL
 
 
 def test_verdict_badge_distinguishes_five_states():

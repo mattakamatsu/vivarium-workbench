@@ -33,6 +33,7 @@ import { placeNewNodesNoOverlap } from './layouts/incremental';
 import {
   collapseRedundantProcesses, collapseRedundantStores, processesToHyperedges, relaxHyperedgePositions,
 } from './collapseRedundant';
+import { chooseInitialView } from './layoutPolicy';
 import { prefetchInner, setInnerCompositeOverrides } from './nodes/InnerCompositePreview';
 import { isHiddenByAncestor, retargetEdgesToVisible, hiddenNodeIds } from './panels/filterHidden';
 import ViewsMenu from './panels/ViewsMenu';
@@ -290,6 +291,13 @@ export default function App() {
   // Latest run id + downloadable flag, lifted from SetupRunPanel via onRunState.
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [downloadable, setDownloadable] = useState(false);
+  // The most recent run's status + failure detail, lifted from the run bar via
+  // onRunState, so the Results tab labels itself from the AUTHORITATIVE status
+  // ("Running…"/"Run complete"/"Run failed") rather than a proxy that can read
+  // "complete" mid-run.
+  const [runStatus, setRunStatus] = useState<string | null>(null);
+  const [runFailed, setRunFailed] = useState(false);
+  const [runError, setRunError] = useState<string | null>(null);
   // The docked Outputs panel starts collapsed (just its tab strip) so the empty
   // dock doesn't eat vertical space before a run; it auto-expands on completion.
   const [outputsOpen, setOutputsOpen] = useState(false);
@@ -856,6 +864,9 @@ export default function App() {
       setVizHtml(null);
       setActiveRunId(null);
       setDownloadable(false);
+      setRunStatus(null);
+      setRunFailed(false);
+      setRunError(null);
     });
     if (!readyFiredRef.current) {
       readyFiredRef.current = true;
@@ -1375,6 +1386,7 @@ export default function App() {
           zIndex: L.z,
           data: {
             ...n.data, _tier: effTier, _detailOverrides: detailOverrides, _minimal: minimalStyle,
+            _compact: compactRef.current,
             _dim: L._dim, _lineage: L._lineage, _wired: L._wired,
             // Full-detail ("open") card = explicitly kept-open ONLY. A plain
             // single click just SELECTS (drives the Inspector + wire highlight)
@@ -1695,6 +1707,12 @@ export default function App() {
       // (e.g. after a renderer change) instead of stale saved positions.
       const fresh = params.get('fresh') === '1';
       if (fresh) freshLayoutRef.current = true;
+      // Embed (?embed=1) keeps its own compact 'hierarchy' default (set in the
+      // useLayoutMode initializer) — the adaptive policy below is skipped for it.
+      const embed = params.get('embed') === '1';
+      // Whether a saved/committed view was applied below; if not, the adaptive
+      // layout policy seeds the initial mode + collapse from the graph's shape.
+      let view: View | null = null;
       // ?compact=1 — a print-figure preset for BUSY multi-process composites:
       // narrow the cards, drop config/symbols/address/figures so the science
       // (name + role + governing equation) leads, and tell the layout to pack
@@ -1711,7 +1729,7 @@ export default function App() {
         setDetailOverrides((o) => ({ ...o, config: 'off', address: 'off', figures: 'off' }));
       }
       if (!fresh) {
-        let view: View | null = decodeView(params.get('view'));
+        view = decodeView(params.get('view'));
         const viewUrl = params.get('viewUrl');
         if (!view && viewUrl) view = await fetchView(viewUrl);
         if (!view) view = getDefaultView(compositeId);
@@ -1735,6 +1753,16 @@ export default function App() {
           } catch { /* offline / static — no server default */ }
         }
         if (view) applyView(view);
+      }
+      // No saved/committed view → adaptive default: read the graph's shape and
+      // pick the initial layout mode + collapse-repeats (big/wide graphs get
+      // Grid + collapse so they don't render as an unreadable flat band). Only
+      // seeds the initial view; the first Layout-menu interaction replaces it.
+      // Skipped in embed mode; the explicit ?layout / ?collapse below still win.
+      if (!view && !embed) {
+        const init = chooseInitialView(state);
+        layoutMode.setModeId(init.modeId);
+        setCollapseRedundant(init.collapseRedundant);
       }
       // Explicit URL params OVERRIDE the applied view: a headless
       // `?hyperedges=1` / `?collapse=1` / `?detail=` render must win over a
@@ -2056,6 +2084,9 @@ export default function App() {
     setVizHtml(null);
     setActiveRunId(null);
     setDownloadable(false);
+    setRunStatus(null);
+    setRunFailed(false);
+    setRunError(null);
   }, [focus]);
 
   // Drill INTO a Composite Process: fetch its inner composite and show it in
@@ -2841,7 +2872,7 @@ export default function App() {
                         onTrajectory={setTrajectory}
                         onVizHtml={setVizHtml}
                         onCompleted={() => { /* Outputs is docked below — always visible */ }}
-                        onRunState={(s) => { setActiveRunId(s.runId); setDownloadable(s.downloadable); }}
+                        onRunState={(s) => { setActiveRunId(s.runId); setDownloadable(s.downloadable); setRunStatus(s.status ?? null); setRunFailed(s.status === 'failed' || s.status === 'orphaned'); setRunError(s.error ?? null); }}
                         transport={transport}
                         emitCandidates={emitCandidates}
                         onToggleEmit={toggleEmit}
@@ -2886,7 +2917,11 @@ export default function App() {
                     readOnly={STATIC}
                     baseName={compositeId ? compositeId.split('.').pop() : (name || 'composite')}
                     declaredViz={declaredViz}
-                    isRunning={activeRunId != null && vizHtml == null}
+                    isRunning={runStatus === 'running' || runStatus === 'queued'
+                      || (runStatus == null && activeRunId != null && vizHtml == null)}
+                    runStatus={runStatus}
+                    runFailed={runFailed}
+                    runError={runError}
                   />
                 </div>
               )}

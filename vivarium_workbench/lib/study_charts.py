@@ -490,6 +490,21 @@ def _resolve_figure_path(study_dir: Path, ref: str) -> Path | None:
     for c in candidates:
         if c.is_file():
             return c
+    # Nested per-arm layout: a consolidated study keeps each absorbed arm's viz
+    # under viz/<arm-slug>/... (e.g. viz/og-32b-fatty-acid-vesicle-stability/
+    # vesicle-3d-structure.html), so the top-level viz/<ref> check above misses
+    # them and the Visualizations tab / native gallery came back empty. Find the
+    # ref's basename anywhere under viz/ or charts/ (mirrors the report's
+    # nested-figure embedding in investigation_report._embed_html_figures).
+    base = Path(ref).name
+    if base:
+        for sub in ("viz", "charts"):
+            d = study_dir / sub
+            if not d.is_dir():
+                continue
+            for f in sorted(d.rglob(base), key=lambda p: p.as_posix()):
+                if f.is_file():
+                    return f
     return None
 
 
@@ -533,6 +548,19 @@ def discover_declared_figure_charts(study_dir: Path,
         if not isinstance(entry, dict):
             continue
         ref, is_iframe, iframe_media = resolve_declared_figure_ref(entry)
+        if not ref:
+            # A live-renderer entry (address: local:/dashboard:<Class>) whose
+            # rendered output is checked in at viz/<name>.html — the render-viz
+            # convention (a Visualization Step writes one self-contained HTML per
+            # declared viz, keyed by the entry's ``name``). Surface that committed
+            # figure as an iframe so the Visualizations tab + report show it with
+            # NO runs.db: these custom figures are never produced by the live
+            # per-test chart path, so without this they appeared nowhere in the
+            # live dashboard (only in the downloadable gallery). A fresh run's
+            # charts still render alongside via the live-render path.
+            name = str(entry.get("name") or "").strip()
+            if name and _resolve_figure_path(study_dir, f"{name}.html") is not None:
+                ref, is_iframe, iframe_media = f"{name}.html", True, "html"
         if not ref:
             continue
         fig = _resolve_figure_path(study_dir, ref)
@@ -701,19 +729,12 @@ def render_v4_test_charts(spec: dict,
         path = measure.get("path")
         title = f"{t.get('name','(unnamed)')}  ({t.get('classification','test')})"
         if not path:
-            # Honesty fix: a silent `continue` here made a declared test
-            # vanish from the report with no signal — a reviewer would just
-            # see fewer cards than declared tests. Emit a visible stub
-            # instead (mirrors the "default-baseline" warning-caption
-            # pattern below).
-            charts.append({
-                "key": f"v4-{t.get('name','test')}",
-                "title": title,
-                "caption": "⚠ Unresolved: this test declares no measure.path.",
-                "status": "unresolved",
-                "source": "live",
-                "data_source": None,
-            })
+            # A test with no measure.path is a scalar assertion, not a chart: it
+            # has no plottable series. It is shown with its verdict on the Audit
+            # tab (every declared test appears there), so emitting an empty
+            # "no measure.path" stub in the Visualizations gallery is pure
+            # redundancy — a wall of placeholder cards that crowds out the real
+            # figures. Skip it here; the test is not lost, it lives in Audit.
             continue
         idx = measure.get("index")
         key = (path, idx)
@@ -735,19 +756,30 @@ def render_v4_test_charts(spec: dict,
             # "default-baseline"` means data WAS found, just from the
             # fallback db). A refusal names the missing path and what the
             # store DOES carry, replacing the prior silent `continue`.
+            # A `kind: derived` measure names a workspace-computed SCALAR
+            # (study_evaluator derived-scalar registry), not an emitted series —
+            # so it has no time series to plot and is graded + shown on the Audit
+            # tab. Skip it here rather than emit a "no time series" placeholder in
+            # the Visualizations gallery (same redundancy as the no-path case).
+            if (measure.get("kind") or "") == "derived":
+                continue
+            # A non-derived measure with no image IS a genuine data gap: a chart
+            # was expected here but no run in any source carries the observable.
+            # Keep this one visible — it is a real signal, not a scalar assertion.
             present = _present_leaves()
-            refusal = Refusal(
-                reason=(
-                    f"no image for observable path {path!r} in this run's store"
-                    + (f" (present: {', '.join(present[:8])}"
-                       f"{', …' if len(present) > 8 else ''})" if present else "")
-                ),
-                missing=[path],
-                present=present,
+            reason = (
+                f"no image for observable path {path!r} in this run's store"
+                + (f" (present: {', '.join(present[:8])}"
+                   f"{', …' if len(present) > 8 else ''})" if present else "")
             )
+            refusal = Refusal(reason=reason, missing=[path], present=present)
             charts.append({
                 "key": f"v4-{t.get('name','test')}",
                 "title": f"{t.get('name','(unnamed)')}  ({t.get('classification','test')})",
+                # caption is a required ChartPayload field; refusal.to_dict() does
+                # not supply one, so set it explicitly (the reason doubles as the
+                # card subtitle) — omitting it 500s the whole /study-charts payload.
+                "caption": reason,
                 **refusal.to_dict(),
                 "source": "live",
                 "data_source": None,
@@ -1650,8 +1682,8 @@ def _compute_db_exists(
 def build_study_charts_payload(ws_root, name: str, *, hide_superseded: bool = False) -> dict:
     """Build the ``GET /api/study-charts/<name>`` payload (pure, unit-testable).
 
-    The single implementation shared by the FastAPI seam (``api/app.py``) and the
-    stdlib server's ``_study_charts_payload`` forwarder. ``hide_superseded``
+    Called directly by the FastAPI seam (``api/app.py``) and
+    ``publish.build_bundle``. ``hide_superseded``
     (opt-in) drops static charts from a superseded run — used by the
     per-investigation report render.
 
@@ -1720,6 +1752,20 @@ def build_study_charts_payload(ws_root, name: str, *, hide_superseded: bool = Fa
             e.get("name"): e for e in ((spec or {}).get("visualizations") or [])
             if isinstance(e, dict)
         }
+        # The study-detail baseline native gallery renders the latest run's
+        # viz.json panels inline. A study-DECLARED visualization is rendered into
+        # viz.json by the run AND into viz/<name>.html post-run, so without this
+        # it appears twice (once as a native panel, once as a declared chart).
+        # Drop the declared chart when the native gallery already shows it (matched
+        # by name); a viz not yet in viz.json still renders as a declared chart.
+        try:
+            from vivarium_workbench.lib.study_native_gallery import (
+                build_study_native_gallery,
+            )
+            native_names = set(
+                (build_study_native_gallery(ws_root, name) or {}).get("panels") or {})
+        except Exception:  # noqa: BLE001 — native gallery is best-effort here
+            native_names = set()
 
         def _is_embedded(c):
             key = c.get("key")
@@ -1731,7 +1777,9 @@ def build_study_charts_payload(ws_root, name: str, *, hide_superseded: bool = Fa
 
         static_charts = static_charts + [
             c for c in declared_figs
-            if c.get("key") not in static_keys and not _is_embedded(c)
+            if c.get("key") not in static_keys
+            and not _is_embedded(c)
+            and c.get("key") not in native_names
         ]
 
     # Per-chart freshness for static charts, matched on-disk against the spec's

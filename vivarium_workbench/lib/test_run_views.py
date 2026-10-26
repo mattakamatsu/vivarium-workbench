@@ -13,8 +13,8 @@ monkeypatch ``lib.study_tests.run_study_tests`` directly.
 
 The workspace root is threaded explicitly as ``ws_root`` (replacing the server
 ``WORKSPACE`` global / ``workspace_paths()`` helper) so the module stays
-importable standalone and flip-ready.  The legacy server.py handlers keep their
-inline logic for now — the dedup happens at the flip.
+importable standalone.  These builders are the sole implementation; ``api/app.py``
+calls them directly.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ def study_tests_run(ws_root: Path, body: dict) -> tuple[dict, int]:
     slug = (body or {}).get("study")
     if not slug:
         return {"error": "missing 'study' in body"}, 400
-    spec_path = WorkspacePaths.load(ws_root).studies / slug / "study.yaml"
+    spec_path = WorkspacePaths.load(ws_root).study_dir(slug) / "study.yaml"
     if not spec_path.exists():
         return {"error": f"study not found: {slug}"}, 404
     from vivarium_workbench.lib.study_tests import (

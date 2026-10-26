@@ -17,6 +17,7 @@ import difflib
 import importlib.metadata as metadata
 import importlib.util
 import json
+
 import os
 import re
 import sys
@@ -33,11 +34,69 @@ _FULL_PLACEHOLDER = re.compile(r"^\$\{([a-zA-Z_][a-zA-Z0-9_]*)\}$")
 _INLINE_PLACEHOLDER = re.compile(r"\$\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 
 
+
+
 def load_spec(path: Path) -> dict:
     text = path.read_text(encoding="utf-8")
     if path.suffix.lower() == ".json":
         return json.loads(text)
     return yaml.safe_load(text)
+
+
+def resolve_generator_entry(spec_id: str, pkg: Optional[str] = None):
+    """Resolve a ``@composite_generator`` entry by its short spec_id.
+
+    Two gaps make a plain ``_REGISTRY.get(spec_id)`` miss for editable-workspace
+    composites, so every run/flush/emitter lookup went through this same hole:
+
+    1. ``_REGISTRY`` is keyed by ``entry.id`` — the fully-qualified module path
+       (e.g. ``mosaic_compose.composites.community.mosaic_glv_vaginal``) — but the
+       rest of the codebase passes the SHORT name (``entry.name``, e.g.
+       ``mosaic_glv_vaginal``). The key never matches the short spec_id, so an
+       import-registered composite is invisible to ``.get(spec_id)``.
+    2. An editable-install workspace package isn't reached by
+       ``discover_generators()`` (``packages_distributions()`` misses it — a
+       known uv/hatchling editable gap, e.g. dist 'genesis' vs import package
+       'viva_genesis'); its composites register only as a side effect of
+       importing the package.
+
+    So: look up by key; if missing and ``pkg`` is given, import it (and prefer
+    its ``build_core``, the convention's registration hook) and retry by key;
+    finally fall back to matching ``entry.name`` across the registry. Returns the
+    ``GeneratorEntry`` or ``None``.
+    """
+    try:
+        from process_bigraph.composite_generator import _REGISTRY, discover_generators
+    except Exception:
+        return None
+    if not _REGISTRY:
+        try:
+            discover_generators()
+        except Exception:
+            pass
+    entry = _REGISTRY.get(spec_id)
+    if entry is not None:
+        return entry
+    if pkg:
+        try:
+            __import__(pkg)
+            try:
+                core_mod = __import__(f"{pkg}.core", fromlist=["build_core"])
+                if hasattr(core_mod, "build_core"):
+                    core_mod.build_core()
+            except Exception:
+                pass
+        except Exception:
+            pass
+        entry = _REGISTRY.get(spec_id)
+        if entry is not None:
+            return entry
+    # Short-name fallback: _REGISTRY is keyed by the full module path (entry.id),
+    # but spec_id is the short entry.name.
+    for candidate in _REGISTRY.values():
+        if getattr(candidate, "name", None) == spec_id:
+            return candidate
+    return None
 
 
 def _spec_record(spec: dict, package: str, stem: str, path: Path,
@@ -184,7 +243,69 @@ def _discover_generators_via_worker(ws_root: Path) -> dict:
         return {}
 
 
-def discover_all_composites(ws_root: Path, package_path: str) -> dict[str, dict]:
+def _discover_workspace_generators(ws_root: Path, package_path: str) -> dict:
+    """``{gid: entry}`` ``@composite_generator`` composites from the WORKSPACE
+    package ONLY, discovered IN-PROCESS.
+
+    The env-worker path (:func:`_discover_generators_via_worker`) exists so the
+    long-lived HTTP process never imports generator modules; but it discovers
+    via ``process_bigraph.composite_generator.discover_generators``, which walks
+    and imports *every* installed bigraph-schema distribution (dozens of
+    packages, minutes of cold imports + provisioning). A short-lived CLI caller
+    that only renders the workspace's own composites — ``gen-readme`` — must not
+    pay that: it would keep just the handful whose module is the workspace
+    package anyway. This imports only this workspace's ``<pkg>/composites/*.py``
+    so their decorators fire, then reads the process-bigraph registry for
+    generator specs under ``package_path``. Returns the same entry-dict shape as
+    the worker, so :func:`discover_all_composites`'s merge is unchanged.
+    Best-effort: a composite module that fails to import is skipped (never
+    raises), matching the env-wide path's per-module tolerance.
+    """
+    out: dict = {}
+    comp_dir = Path(ws_root) / package_path / "composites"
+    if not comp_dir.is_dir():
+        return out
+    import importlib
+    for py in sorted(comp_dir.glob("*.py")):
+        if py.stem.startswith("_"):
+            continue
+        try:
+            importlib.import_module(f"{package_path}.composites.{py.stem}")
+        except Exception:  # noqa: BLE001 — best-effort, skip an unimportable module
+            continue
+    try:
+        from process_bigraph.composite_generator import _cs, _entry_for
+        specs = _cs.all_specs()
+    except Exception:  # noqa: BLE001 — no process-bigraph registry → spec-only
+        return out
+    ws_prefix = package_path + "."
+    for sid, s in specs.items():
+        if getattr(s, "kind", None) != "generator":
+            continue
+        try:
+            e = _entry_for(s)
+        except Exception:  # noqa: BLE001
+            continue
+        mod = getattr(e, "module", "") or ""
+        if not (mod == package_path or mod.startswith(ws_prefix)):
+            continue  # only THIS workspace's generators, not leaked installed ones
+        out[sid] = {
+            "name": e.name,
+            "description": getattr(e, "description", "") or "",
+            "parameters": getattr(e, "parameters", {}) or {},
+            "module": mod,
+            "default_n_steps": getattr(e, "default_n_steps", None),
+            "preferred_time": getattr(e, "preferred_time", None),
+            "visualizations": list(getattr(e, "visualizations", []) or []),
+            "methods": list(getattr(e, "methods", []) or []),
+            "fidelity": getattr(e, "fidelity", "") or "",
+            "n_processes": getattr(e, "n_processes", None),
+        }
+    return out
+
+
+def discover_all_composites(ws_root: Path, package_path: str,
+                            *, scope: str = "all") -> dict[str, dict]:
     """Discover composites from the workspace + every installed pbg-* package.
 
     If the workspace's package is also pip-installed (e.g., `pip install -e .`),
@@ -198,16 +319,23 @@ def discover_all_composites(ws_root: Path, package_path: str) -> dict[str, dict]
     ``kind: "spec"`` and gain a derived ``module``. If pbg-superpowers is not
     importable the function falls back to spec-only behavior.
     """
+    # scope="workspace": discover ONLY this workspace's composites (FS docs +
+    # in-process workspace-package generators) — no installed-package scan, no
+    # federation, no env-worker import of the whole environment. Used by the
+    # gen-readme CLI, whose output keeps only workspace-local composites anyway.
+    workspace_only = scope == "workspace"
+
     out: dict[str, dict] = {}
     out.update(discover_workspace_composites(ws_root, package_path))
-    for spec_id, rec in discover_installed_pbg_composites().items():
-        if spec_id not in out:
-            out[spec_id] = rec
+    if not workspace_only:
+        for spec_id, rec in discover_installed_pbg_composites().items():
+            if spec_id not in out:
+                out[spec_id] = rec
 
-    # Federated composites from linked workspaces under external/ (read-only).
-    from vivarium_workbench.lib import federation as _fed
-    for spec_id, rec in _fed.federated_composites(ws_root).items():
-        out.setdefault(spec_id, rec)
+        # Federated composites from linked workspaces under external/ (read-only).
+        from vivarium_workbench.lib import federation as _fed
+        for spec_id, rec in _fed.federated_composites(ws_root).items():
+            out.setdefault(spec_id, rec)
 
     # Tag every spec entry with kind + derived module (idempotent).
     for spec_id, rec in out.items():
@@ -218,7 +346,9 @@ def discover_all_composites(ws_root: Path, package_path: str) -> dict[str, dict]
     # Merge @composite_generator entries — discovered in the env worker (importing
     # generator modules is workspace Python, kept out of the HTTP process). The
     # workbench keeps the pure FS/YAML spec scan above + the shaping below.
-    for gid, entry in _discover_generators_via_worker(ws_root).items():
+    _generators = (_discover_workspace_generators(ws_root, package_path)
+                   if workspace_only else _discover_generators_via_worker(ws_root))
+    for gid, entry in _generators.items():
         if gid in out:
             continue
         rec: dict = {
@@ -234,11 +364,21 @@ def discover_all_composites(ws_root: Path, package_path: str) -> dict[str, dict]
         # Generator entries always carry default_n_steps (int | None); emit it
         # unconditionally so callers can rely on the key being present.
         rec["default_n_steps"] = entry.get("default_n_steps")
+        rec["preferred_time"] = entry.get("preferred_time")
         # Canonical visualizations declared on @composite_generator. Always a
         # list (empty when the generator omits the field). The dashboard's
         # study-run handlers merge these defaults into the Study's viz list
         # so callers inherit the composite's simulation-report panels.
         rec["visualizations"] = list(entry.get("visualizations") or [])
+        # Modeling-provenance (process-bigraph methods/fidelity). Always present
+        # (empty list / "" when the generator declares none) so callers — e.g.
+        # the investigation-graph "Methods · Simulations" card — can rely on the
+        # keys and degrade gracefully.
+        rec["methods"] = list(entry.get("methods") or [])
+        rec["fidelity"] = entry.get("fidelity") or ""
+        # Number of process/step nodes in the composite (emitter excluded),
+        # counted by the env worker when it built the doc. None when unavailable.
+        rec["n_processes"] = entry.get("n_processes")
         out[gid] = rec
 
     # Tag origin: own/installed/generator composites get origin_repo None
@@ -412,6 +552,11 @@ def _study_composite_refs(spec: dict) -> list[str]:
         bl = conds.get("baseline")
         if isinstance(bl, dict):
             _add(bl.get("composite"))
+        elif isinstance(bl, list):
+            # Multi-arm study: every arm is a baseline composite in its own right.
+            for arm in bl:
+                if isinstance(arm, dict):
+                    _add(arm.get("composite"))
         for v in (conds.get("variants") or []):
             if isinstance(v, dict):
                 _add(v.get("composite"))
@@ -466,6 +611,62 @@ def baseline_steps_for_study(spec: dict, steps_index: dict) -> "int | None":
             n = steps_index.get(key)
             if n:
                 return n
+    return None
+
+
+def composite_provenance_index(
+        ws_root: Path, package_path: str | None = None) -> dict[str, dict]:
+    """Map composite id / trailing-name / ``name`` → modeling-provenance dict.
+
+    The value is ``{"methods": [...], "fidelity": "...", "name": "..."}`` drawn
+    from the process-bigraph ``methods`` / ``fidelity`` fields a composite
+    declares (see :func:`discover_all_composites`). Keyed the same three ways as
+    :func:`composite_steps_index` so a study's short baseline alias, a
+    ``local:``-prefixed ref, or a dotted id all resolve. A composite that
+    declares neither field is still indexed (empty methods, ``""`` fidelity) so
+    callers can tell "declared nothing" from "not found". Best-effort: returns
+    ``{}`` on any discovery failure.
+    """
+    ws_root = Path(ws_root)
+    if package_path is None:
+        try:
+            ws_data = yaml.safe_load((ws_root / "workspace.yaml").read_text(encoding="utf-8")) or {}
+            package_path = ws_data.get("package_path") or (
+                "pbg_" + str(ws_data.get("name", "")).replace("-", "_"))
+        except Exception:  # noqa: BLE001
+            package_path = ""
+    idx: dict[str, dict] = {}
+    try:
+        for cid, rec in discover_all_composites(ws_root, package_path).items():
+            prov = {
+                "methods": list(rec.get("methods") or []),
+                "fidelity": rec.get("fidelity") or "",
+                "name": rec.get("name") or cid.rsplit(".", 1)[-1],
+            }
+            idx[cid] = prov
+            idx.setdefault(cid.split(".")[-1], prov)
+            nm = rec.get("name")
+            if isinstance(nm, str) and nm:
+                idx.setdefault(nm, prov)
+    except Exception:  # noqa: BLE001
+        pass
+    return idx
+
+
+def baseline_provenance_for_study(spec: dict, prov_index: dict) -> "dict | None":
+    """The study baseline composite's ``{methods, fidelity, name}`` (or ``None``).
+
+    Mirrors :func:`baseline_steps_for_study`: matches the study's first declared
+    composite ref (baseline first) against ``prov_index`` by full ref, the part
+    after a ``local:``-style protocol, and the trailing dotted segment.
+    """
+    if not prov_index:
+        return None
+    for ref in _study_composite_refs(spec):
+        for key in (ref, ref.split(":")[-1], ref.split(".")[-1]):
+            p = prov_index.get(key)
+            if p is not None:
+                return p
     return None
 
 
@@ -611,13 +812,19 @@ def _dedupe_alias_composites(records: list) -> list:
     return out
 
 
-def composites_data(ws_root: Path) -> dict:
+def composites_data(ws_root: Path, *, scope: str = "all") -> dict:
     """Pure data builder for GET /api/composites — returns ``{"composites": [...]}``.
 
     Discovers every composite visible to *ws_root* (workspace-local + installed
     ``pbg-*`` packages), applies the per-workspace registry allow-list, and
     collapses alias duplicates. Called by ``lib.composites_query`` (in a fresh
     subprocess) and by ``publish.build_bundle``.
+
+    ``scope="workspace"`` restricts discovery to this workspace's OWN composites
+    (FS docs + in-process workspace-package generators), skipping the installed-
+    package / federation / env-worker environment scan. The ``gen-readme`` CLI
+    uses it: it keeps only ``workspace_local`` rows anyway, and the env-wide scan
+    imports every installed bigraph-schema package (the ``readme-check`` timeout).
 
     Moved from ``vivarium_workbench.server._composites_data`` so it has no
     dependency on the retired stdlib server or a module-global ``WORKSPACE``.
@@ -640,7 +847,7 @@ def composites_data(ws_root: Path) -> dict:
             _importlib.import_module(pkg)
         except Exception:
             pass
-        specs = discover_all_composites(ws_root, pkg)
+        specs = discover_all_composites(ws_root, pkg, scope=scope)
         ws_prefix_dot = pkg + "."
         out: list = []
         for s in specs.values():
@@ -649,8 +856,12 @@ def composites_data(ws_root: Path) -> dict:
             rec.setdefault("module", "")
             if "default_n_steps" not in rec:
                 rec["default_n_steps"] = None
+            if "preferred_time" not in rec:
+                rec["preferred_time"] = None
             mod = rec.get("module") or ""
             rec["workspace_local"] = bool(mod == pkg or mod.startswith(ws_prefix_dot))
+            # Composite contract-audit needs a built core (deferred); specs are discovered coreless.
+            rec["contract_audit"] = {"status": "unavailable"}
             out.append(rec)
         out = filter_composites(out, ws_data)
         out = _dedupe_alias_composites(out)

@@ -405,7 +405,7 @@ body {
    side wire-loops don't clip at the canvas edge. */
 .process-node.is-minimal {
   background: #fdfcfa;
-  width: auto; min-width: 176px; max-width: 260px;
+  width: auto; min-width: 208px; max-width: 360px;
   min-height: 120px;
   margin: 0 auto;
   display: flex; flex-direction: column; justify-content: center;
@@ -594,7 +594,14 @@ body {
    rather than reading as a short bar — the layout already reserves the taller
    full-tier footprint, so this just fills it. --proc-min-h lets a specific view
    (compact/minimal) override the floor. */
-.process-node { min-height: max(var(--proc-min-h, 168px), min-content, var(--ports-min-h, 0px)); }
+/* Floor the card height to the taller of the view's base footprint and the
+   per-port reservation (--ports-min-h = (maxPorts+1)·rowH, set inline by
+   ProcessNode). This is a FLOOR only — taller center content (long equations /
+   descriptions) still expands the box via normal flow. NOTE: `min-content`
+   must NOT appear inside this max() — it's a keyword, not a <length>, so
+   Chromium treats the whole max() as invalid and drops it (min-height→0),
+   which collapsed every many-port card onto its absolutely-positioned ports. */
+.process-node { min-height: max(var(--proc-min-h, 168px), var(--ports-min-h, 0px)); }
 /* Border dots sit half-outside the card edge — don't clip them. */
 .process-node { overflow: visible; }
 
@@ -634,6 +641,14 @@ body {
   font-family: var(--bk-mono); font-size: 13px; color: var(--bk-muted);
   opacity: 0.9;
   max-width: calc(var(--port-col, 140px) - 13px); overflow: hidden; text-overflow: ellipsis;
+}
+/* The port's physical unit, shown as a small pill beside the raw type so a
+   numeric port reads as "float · molar" rather than a bare "float". */
+.port-in-units {
+  font-family: var(--bk-mono); font-size: 11px; line-height: 1.3;
+  margin-left: 5px; padding: 0 5px; border-radius: 6px;
+  background: var(--bk-accent-soft, rgba(15,118,107,0.12));
+  color: var(--bk-accent, #0f766b); white-space: nowrap;
 }
 /* Contract meaning for a documented port — the book-body gloss that supersedes
    the raw type when present (#2). */
@@ -731,14 +746,21 @@ body {
    box for its big centered name). --port-col is the ADAPTIVE column width that
    ProcessNode measures from the longest port label; the px fallback is the old
    fixed reservation for any card that doesn't set it. */
+/* The center ALWAYS gets at least --center-min of its own width (set inline by
+   ProcessNode: 300px when it renders a governing equation / symbol legend, else
+   196px), so the two port-column margins can never squeeze the process NAME into
+   a one-character vertical sliver — the card grows wider instead (shrink-to-fit
+   react-flow node). This is the "make the process wider by default" floor. */
+.process-node-center { min-width: var(--center-min, 196px); box-sizing: border-box; }
 .process-node-contract .process-node-center,
-.process-node-full     .process-node-center { margin: 0 var(--port-col, 122px); }
+.process-node-full     .process-node-center { margin: 0 var(--port-col, 108px); }
 /* No-contract tiers use bigger port labels, so give the center more side
    clearance — otherwise a wide port type ("concentration") overlaps the big
-   centered name. */
+   centered name. The gutter fallback is thinner than before so the name keeps
+   more of the box. */
 .process-node-ports    .process-node-center,
 .process-node-types    .process-node-center,
-.process-node-config   .process-node-center { margin: 0 var(--port-col, 158px); }
+.process-node-config   .process-node-center { margin: 0 var(--port-col, 128px); }
 /* No ports shown → the side columns are gone, so reclaim the port-clearing
    margins: the center content (name / config / contract / math) fills the whole
    card, the config band spans edge-to-edge, and the name grows large. */
@@ -2382,13 +2404,15 @@ textarea.sr-input {
    originals stay the default (1) and a saved view / headless render keeps the
    chosen size. */
 .loom-canvas { --loom-fs: 1; }
-/* process titles (base + per-tier) */
-.process-node-title { font-size: calc(25px * var(--loom-fs, 1)); }
-.process-node-glyph  .process-node-title { font-size: calc(38px * var(--loom-fs, 1)); }
-.process-node-ports  .process-node-title { font-size: calc(31px * var(--loom-fs, 1)); }
-.process-node-types  .process-node-title { font-size: calc(28px * var(--loom-fs, 1)); }
-.process-node-config .process-node-title { font-size: calc(25px * var(--loom-fs, 1)); }
-.process-node-noports .process-node-title { font-size: calc(28px * var(--loom-fs, 1)) !important; }
+/* process titles (base + per-tier). Bases trimmed (was 25/38/31) so a process
+   title no longer balloons away from the store/port labels as --loom-fs grows —
+   the spread between the largest and smallest text is narrowed at the source. */
+.process-node-title { font-size: calc(22px * var(--loom-fs, 1)); }
+.process-node-glyph  .process-node-title { font-size: calc(32px * var(--loom-fs, 1)); }
+.process-node-ports  .process-node-title { font-size: calc(28px * var(--loom-fs, 1)); }
+.process-node-types  .process-node-title { font-size: calc(26px * var(--loom-fs, 1)); }
+.process-node-config .process-node-title { font-size: calc(24px * var(--loom-fs, 1)); }
+.process-node-noports .process-node-title { font-size: calc(26px * var(--loom-fs, 1)) !important; }
 /* process meta / port labels / prose / equations */
 .process-node-meta { font-size: calc(17px * var(--loom-fs, 1)); }
 .process-node-config .process-node-meta { font-size: calc(26px * var(--loom-fs, 1)); }
@@ -2396,12 +2420,17 @@ textarea.sr-input {
 .port-in-type { font-size: calc(15px * var(--loom-fs, 1)); }
 .process-node-config .port-in-name { font-size: calc(24px * var(--loom-fs, 1)); }
 .process-node-config .port-in-type { font-size: calc(17px * var(--loom-fs, 1)); }
+/* hierarchy-mode port chips (hang off the node edges) — these were a flat 14px
+   with NO --loom-fs multiplier, so they ignored the Text size control entirely.
+   Base lifted 14->16 and now scales with everything else. */
+.port-label-name { font-size: calc(16px * var(--loom-fs, 1)); }
 .contract-recital { font-size: calc(18px * var(--loom-fs, 1)); }
 .process-node-description { font-size: calc(15px * var(--loom-fs, 1)); }
 .process-node-symbols { font-size: calc(15px * var(--loom-fs, 1)); }
 .process-node-math .katex { font-size: calc(1.7em * var(--loom-fs, 1)); }
-/* store labels / values / types (base + per-tier) */
-.store-label { font-size: calc(15px * var(--loom-fs, 1)); }
+/* store labels / values / types (base + per-tier). Base lifted 15->18 to sit
+   closer to the (trimmed) process-title base so the two track together. */
+.store-label { font-size: calc(18px * var(--loom-fs, 1)); }
 .store-node-value { font-size: calc(10px * var(--loom-fs, 1)); }
 .store-node-type  { font-size: calc(12px * var(--loom-fs, 1)); }
 .store-node-ports .store-label { font-size: calc(30px * var(--loom-fs, 1)); }

@@ -337,6 +337,33 @@ def _diagnostic_already_seeded(spec: dict) -> bool:
     return False
 
 
+#: authored verdicts that read as a documented terminal refutation
+_REFUTED_VERDICTS = {"refuted", "honest-negative", "honest_negative", "negative"}
+
+
+def _is_refuted(spec: dict) -> bool:
+    return str(spec.get("verdict") or "").strip().lower() in _REFUTED_VERDICTS
+
+
+def _primary_test_failed(spec: dict) -> bool:
+    """True when a NON-diagnostic test fails in the canonical run — i.e. a primary
+    or unclassified test (an explicitly ``diagnostic`` test alone is a qualified
+    result, not a primary failure). Unclassified counts as primary so a real
+    failure is never silently missed. Tolerant: missing outcomes → False."""
+    try:
+        from viva_superpowers.study_verdict import canonical_outcomes
+        outcomes = canonical_outcomes(spec)
+    except Exception:  # noqa: BLE001
+        return False
+    cls = {t.get("name"): t.get("classification")
+           for t in spec.get("behavior_tests") or [] if isinstance(t, dict)}
+    for name, row in (outcomes or {}).items():
+        res = row.get("result") if isinstance(row, dict) else row
+        if str(res).upper() in ("FAIL", "FAILED") and cls.get(name) != "diagnostic":
+            return True
+    return False
+
+
 def _diagnostic_branch_items(slug: str, spec: dict) -> list[dict]:
     """A failed / needs-calibration study with no seeded diagnostic child (#19).
 
@@ -353,6 +380,18 @@ def _diagnostic_branch_items(slug: str, spec: dict) -> list[dict]:
         return []
     if _diagnostic_already_seeded(spec):
         return []
+    # ``roll_up_verdict`` returns 'failed' on ANY failing test, but this prompt is
+    # specifically about PRIMARY-test failure (its message + action say so). Don't
+    # flag a study whose primary tests PASS and only a diagnostic/secondary test
+    # failed — that is a *qualified* result, not an undiagnosed primary failure.
+    # And don't flag a study whose authored verdict is a documented terminal
+    # *refutation*: the primary failure IS the recorded conclusion, already
+    # diagnosed. (A 'needs_calibration' roll-up is left untouched.)
+    if result == "failed":
+        if not _primary_test_failed(spec):
+            return []
+        if _is_refuted(spec):
+            return []
     return [_item(
         "diagnostic_branch_needed", "high", slug, slug,
         f"Study '{slug}' verdict is '{result}' with no diagnostic study seeded",
@@ -506,6 +545,66 @@ def _member_studies(wp: WorkspacePaths, inv_spec: dict) -> list[tuple[str, dict]
     return out
 
 
+def _unresolved_composite_items(slug: str, spec: dict, known_ids: set) -> list[dict]:
+    """Studies whose declared composite ref does NOT resolve to a registered
+    composite id — a hard readiness blocker: the study cannot build or run. The
+    concrete ref (e.g. ``viva_lumenoid.growth_runs.run_sheet_growth_2d``) is put
+    in ``detail`` so the needs-attention surface shows what is wrong, not just a
+    link to the study."""
+    from vivarium_workbench.lib import composite_lookup
+    out: list[dict] = []
+    try:
+        unresolved = composite_lookup.unresolved_study_composite_refs(spec, known_ids)
+    except Exception:  # noqa: BLE001
+        return out
+    for ref in unresolved:
+        out.append(_item(
+            "unresolved_composite", "high", slug, ref,
+            f"Study '{slug}' references an unregistered composite",
+            f"composite not found in registry: {ref}",
+            "declare a real .composite.yaml / fix the composite ref so the study can build + run",
+        ))
+    return out
+
+
+def _narrative_gap_items(ws_root: Path, inv_slug: str, wp: "WorkspacePaths",
+                         inv_spec: dict) -> list[dict]:
+    """Signal 7 — unsupported narrative transitions (RFC-0005).
+
+    An adjacent pair of claims in the derived narrative with no support/
+    prerequisite path between them is a gap the narrative audit flags; each
+    becomes a needs-attention item carrying its candidate follow-up study. This
+    is where a narrative gap becomes an investigation request. Build-free and
+    tolerant; omitted entirely when the viva_superpowers derivation layer is
+    unavailable (so the scan degrades, never raises).
+    """
+    try:
+        from viva_superpowers.argument_store import derive_argument
+        from viva_superpowers.narrative import audit, narrate
+    except Exception:  # noqa: BLE001
+        return []
+    studies_by_slug = {slug: spec for slug, spec in _member_studies(wp, inv_spec)}
+    try:
+        graph = derive_argument(inv_spec, studies_by_slug)
+        nar = narrate(graph, question=inv_spec.get("question"))
+        gaps = audit(nar, graph)
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[dict] = []
+    for g in gaps:
+        fu = g.get("followup") or {}
+        sev = "high" if g.get("verdict_escalation") else "medium"
+        out.append(_item(
+            "narrative_gap", sev, fu.get("parent_study"),
+            f"{g.get('from')}→{g.get('to')}",
+            "Unsupported narrative transition",
+            g.get("missing_evidence") or
+            "The argument moves between claims without a supporting or prerequisite link.",
+            (f"Add the missing evidence, or seed follow-up study {fu.get('id', '')}.").rstrip(),
+        ))
+    return out
+
+
 def scan_investigation(
     ws_root: Path | str,
     inv_slug: str,
@@ -536,15 +635,48 @@ def scan_investigation(
 
     items: list[dict] = []
 
+    # Live denominators for the per-check summary (what the scan actually looked
+    # at), so the UI can show "N of M" rather than prose. Cheap: member studies
+    # are already iterated below; the AC matrix is one YAML roll-up.
+    member_pairs = _member_studies(wp, inv_spec)
+    member_count = len(member_pairs)
+    ac_total = 0
+    ac_covered = 0
+    try:
+        _m = linkage_index.ac_gating_matrix(ws_root, inv_slug)
+        _crit = _m.get("criteria") or []
+        ac_total = len(_crit)
+        ac_covered = ac_total - len(_m.get("gaps") or [])
+    except Exception:  # noqa: BLE001
+        pass
+
     # Signal 1 — uncovered acceptance criteria (investigation-level).
     try:
         items.extend(_uncovered_ac_items(ws_root, inv_slug))
     except Exception:  # noqa: BLE001
         pass
 
+    # Signal 7 — unsupported narrative transitions (RFC-0005, investigation-level).
+    try:
+        items.extend(_narrative_gap_items(ws_root, inv_slug, wp, inv_spec))
+    except Exception:  # noqa: BLE001
+        pass
+
     # Per member study: signals 2,3,5,6 (+4 when opted in). Each in its own
     # try/except so one failing source never sinks the whole scan.
-    for slug, spec in _member_studies(wp, inv_spec):
+    # Composite-resolution readiness: the set of registered composite ids, computed
+    # once (cached/tolerant). A study whose composite ref is not in it cannot run.
+    try:
+        from vivarium_workbench.lib import composite_lookup
+        _known_ids = composite_lookup.known_composite_ids(ws_root)
+    except Exception:  # noqa: BLE001
+        _known_ids = set()
+
+    for slug, spec in member_pairs:
+        try:
+            items.extend(_unresolved_composite_items(slug, spec, _known_ids))
+        except Exception:  # noqa: BLE001
+            pass
         try:
             items.extend(_verdict_divergence_items(slug, spec))
         except Exception:  # noqa: BLE001
@@ -601,11 +733,62 @@ def scan_investigation(
         _SEVERITY_RANK.get(i["severity"], 99), i["kind"], i["ref"]
     ))
 
+    summary = _summary(items)
+    summary["member_count"] = member_count
+    summary["ac_total"] = ac_total
+    summary["ac_covered"] = ac_covered
+
     return {
         "investigation": inv_slug,
         "items": items,
-        "summary": _summary(items),
+        "summary": summary,
+        "checks": _checks(summary, member_count, ac_total, ac_covered,
+                          include_phantom=observables_for_ref is not None),
     }
+
+
+# Each check the scan runs, with a live "examined" denominator. ``mode`` tells the
+# UI how to read the numbers: 'coverage' => ac_covered/ac_total; 'studies' =>
+# (member_count - flagged)/member_count passing. Order = how they're shown.
+_CHECK_CATALOG = [
+    ("uncovered_ac",             "Acceptance criteria covered",              "coverage"),
+    ("unresolved_composite",     "Composites resolve in the registry",       "studies"),
+    ("verdict_divergence",       "Verdicts match the authored gate",         "studies"),
+    ("hard_gate",                "Hard gates passing",                        "studies"),
+    ("test_regression",          "No behavior-test regressions",             "studies"),
+    ("diagnostic_branch_needed", "Failed verdicts have a diagnostic study",  "studies"),
+    ("invariant_regression",     "No invariant regressions",                 "studies"),
+    ("open_feedback",            "Expert feedback addressed",                 "studies"),
+    ("param_drift",              "No parameter drift",                        "studies"),
+    ("unregistered_confirmatory","Confirmatory studies registered",          "studies"),
+    ("stale_finding",            "No stale findings",                         "studies"),
+    ("env_stale",                "Run environments current",                  "studies"),
+    ("nondeterministic",         "Runs reproducible",                         "studies"),
+    ("phantom_observable",       "Observables exist in the structure",       "studies"),
+]
+
+
+def _checks(summary: dict, member_count: int, ac_total: int, ac_covered: int,
+            *, include_phantom: bool) -> list[dict]:
+    """Per-check live rollup: {kind, label, mode, flagged, examined, passing}.
+
+    Pure projection of the summary + denominators — invents no new judgment.
+    """
+    by_kind = summary.get("by_kind") or {}
+    out: list[dict] = []
+    for kind, label, mode in _CHECK_CATALOG:
+        if kind == "phantom_observable" and not include_phantom:
+            continue
+        flagged = int(by_kind.get(kind, 0))
+        if mode == "coverage":
+            examined, passing = ac_total, ac_covered
+        else:
+            examined, passing = member_count, max(0, member_count - flagged)
+        out.append({
+            "kind": kind, "label": label, "mode": mode,
+            "flagged": flagged, "examined": examined, "passing": passing,
+        })
+    return out
 
 
 # ---------------------------------------------------------------------------

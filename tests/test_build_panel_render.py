@@ -15,15 +15,26 @@ TPL = (ROOT / "templates" / "study-detail.html").read_text(encoding="utf-8")
 
 
 def test_assurance_subtitles_reframed():
-    # narrative framing per tab; the old "Audit — does this study pass its own bar"
-    # collision on the Tests panel is gone.
-    tests_panel = TPL[TPL.index('id="panel-tests"'):TPL.index('id="panel-audit"')]
-    assert "The bar." in tests_panel
-    assert "does this study pass its own bar" not in tests_panel      # collision removed
-    audit_panel = TPL[TPL.index('id="panel-audit"'):TPL.index('id="panel-build"')]
-    assert "Is the bar sound?" in audit_panel
-    build_panel = TPL[TPL.index('id="panel-build"'):]
-    assert "Was it earned?" in build_panel
+    # 5-tab layout: Tests folds into Audit (first section) and Build folds into
+    # Model (Advanced). The narrative framing per concept is preserved.
+    assert 'id="panel-tests"' not in TPL
+    assert 'id="panel-build"' not in TPL
+    audit_panel = TPL[TPL.index('id="panel-audit"'):TPL.index('id="panel-conclusions"')]
+    # Tests content is still the Audit tab's first section, but the "Tests — the
+    # bar" heading + "The bar"/"Is the bar sound?" explainer prose were removed
+    # (presentation cleanup). The readiness-gaps mount now leads the panel.
+    assert "Tests — the bar" not in audit_panel
+    assert "Is the bar sound?" not in audit_panel
+    assert 'id="audit-readiness"' in audit_panel
+    assert "does this study pass its own bar" not in audit_panel
+    # The "Advanced — build provenance" section (with its "How the model was
+    # built" intro) was removed from the Model panel as presentation cleanup.
+    compose_panel = TPL[TPL.index('id="panel-compose"'):TPL.index('id="panel-simulate"')]
+    assert "How the model was built" not in compose_panel
+    assert "build provenance" not in compose_panel
+    # The build-loop rendering code (the "was it earned?" verdict framing) still
+    # exists in the JS — it is simply no longer mounted in the template.
+    assert "Was it earned?" in JS
 
 
 def test_build_panel_renders_the_trajectory():

@@ -2,14 +2,14 @@
 
 Extracted from ``vivarium_workbench.server`` so the FastAPI seam
 (``api/app.py``) can call them without importing the stdlib server module.
-The single implementation is shared: ``server.py`` keeps thin shims with
-identical names/signatures that delegate here.
+These builders are called directly by the FastAPI seam; ``server.py`` no longer
+has the handlers.
 
 Phase A Batch 7 — five routes:
   GET /api/report-lint         → build_report_lint
   GET /api/linkage-index       → build_linkage_index
   GET /api/needs-attention     → build_needs_attention
-  GET /api/inputs              → _inputs_payload lives in server.py (already ws_root-parameterized)
+  GET /api/inputs              → _inputs_payload (ws_root-parameterized)
   GET /api/investigation/{slug}         → build_iset_detail
 """
 
@@ -39,6 +39,55 @@ from vivarium_workbench.lib.workspace_paths import WorkspacePaths
 from vivarium_workbench.lib.investigation_members import investigation_member_slugs
 from vivarium_workbench.lib import readouts_views as _readouts_views
 from vivarium_workbench.lib import study_derivations as _study_derivations
+from vivarium_workbench.lib.study_ontology import (
+    derive_execution_status as _derive_execution_status,
+    derive_verdict as _derive_verdict,
+)
+
+
+def _unloadable_study_node(sp: "Path", slug: str, error: str) -> dict:
+    """Neutral graph node for a member study whose spec fails v3 validation.
+
+    A study spec can fail to validate for a perfectly benign reason: a
+    *planned* study whose baseline composite hasn't been built yet (e.g.
+    ``baseline[0]`` lacks a ``composite``/``step``/``process``). That is an
+    authoring/not-yet-built state, NOT a failed execution — so the node must
+    NOT masquerade as ``status: invalid`` (which the investigation-graph card's
+    ``_execState`` maps to the red "⊘ Failed" badge, and which the investigation
+    roll-up counts as a failed child).
+
+    Recover the authored lifecycle/execution axis straight from the raw YAML so
+    the card shows the study's true neutral state (Planned/Proposed). A study
+    that genuinely ran and failed (``simulation_status: failed`` or an authored
+    ``status: invalid``/``failed``) still derives to ``failed`` and renders as
+    such — the ``failed`` badge is reserved for real run failures, per
+    ``study_ontology.derive_execution_status``'s contract. The validation error
+    is preserved on ``spec_error`` for diagnostics.
+    """
+    raw: dict = {}
+    try:
+        loaded = yaml.safe_load(Path(sp).read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            raw = loaded
+    except Exception:  # noqa: BLE001 — unreadable/empty file degrades gracefully
+        raw = {}
+    authored_status = str(raw.get("status") or "").strip()
+    node: dict = {
+        "name": slug,
+        # Keep the authored lifecycle status (e.g. "planned"); only fall back to
+        # the legacy "invalid" sentinel when the file carries no status at all.
+        "status": authored_status or "invalid",
+        # Always carry the derived execution axis so the client honours it
+        # (execution_status wins in _execState) instead of inferring "failed"
+        # from the "invalid" status sentinel.
+        "execution_status": _derive_execution_status(raw, authored_status),
+        "spec_error": error,
+    }
+    _verdict = _derive_verdict(raw)
+    if _verdict:
+        node["verdict"] = _verdict
+    return node
+
 
 # ---------------------------------------------------------------------------
 # Module-level TTL cache for the linkage index (mirrors server._LINKAGE_CACHE)
@@ -51,9 +100,10 @@ _LINKAGE_TTL = 30.0  # seconds
 def clear_cache() -> None:
     """Clear the linkage-index TTL cache.
 
-    Called from ``server._invalidate_workspace_caches`` on a workspace switch so
-    a re-pointed workspace never serves the previous workspace's cached linkage
-    index. Mirrors the ``clear_cache`` contract of the other lib view modules
+    Registered via ``active_workspace.register_clear_cb`` and fired by
+    ``active_workspace.invalidate()`` on a workspace switch so a re-pointed
+    workspace never serves the previous workspace's cached linkage index.
+    Mirrors the ``clear_cache`` contract of the other lib view modules
     (``observables_views``, ``composite_state_views``) — the source-switch hook
     invokes all three.
     """
@@ -479,9 +529,9 @@ def build_linkage_index(
 
     ``observables_for_ref_fn``: injectable callable ``(ws_root, ref) ->
     dict | tuple`` used for the SP4b observable_registry / composite paths.
-    The server.py shim injects ``server._observables_for_ref`` so tests can
-    monkeypatch it; the FastAPI route leaves it ``None`` (those paths degrade
-    gracefully to empty payloads when no fn is supplied).
+    The FastAPI route (and the tests) inject
+    ``observables_views.observables_for_ref_payload``; when no fn is supplied
+    those paths degrade gracefully to empty payloads.
     """
     ws_root = Path(ws_root)
     try:
@@ -563,19 +613,128 @@ def build_needs_attention(
         return _empty, 200
 
 
+def _collect_cite_keys(obj: Any, acc: set) -> None:
+    """Recursively collect every bib key under any ``cites`` field of a nested
+    study spec. ``cites`` may be an inline list (``cites: [a, b]``), a block
+    list, or a bare string — and it appears at study root AND nested inside
+    findings / expected / acceptance blocks, so the whole tree is walked."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "cites":
+                if isinstance(v, str):
+                    acc.add(v)
+                elif isinstance(v, (list, tuple)):
+                    acc.update(x for x in v if isinstance(x, str))
+            else:
+                _collect_cite_keys(v, acc)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _collect_cite_keys(item, acc)
+
+
+def _study_citation_index(ws_root: Path) -> dict:
+    """Map each cited bib key -> ``[{slug, title, investigation}]`` by scanning
+    every ``study.yaml`` for ``cites:`` fields (recursively; inline or block).
+
+    Powers the Resources page "Cited by" chips that link a reference to the
+    studies that cite it. Best-effort: a malformed or unreadable study is
+    skipped, never raising."""
+    index: dict = {}
+    try:
+        studies_dir = WorkspacePaths.load(ws_root).dir("studies")
+    except Exception:  # noqa: BLE001
+        return index
+    if not studies_dir.is_dir():
+        return index
+    for sy in sorted(studies_dir.rglob("study.yaml")):
+        try:
+            spec = yaml.safe_load(sy.read_text(encoding="utf-8")) or {}
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(spec, dict):
+            continue
+        keys: set = set()
+        _collect_cite_keys(spec, keys)
+        if not keys:
+            continue
+        slug = spec.get("name") or sy.parent.name
+        entry = {
+            "slug": slug,
+            "title": spec.get("title") or slug,
+            "investigation": spec.get("investigation") or "",
+        }
+        for k in keys:
+            index.setdefault(k, []).append(entry)
+    for k in index:
+        # Stable, de-duplicated order (a study could cite a key twice).
+        seen: set = set()
+        uniq = []
+        for e in sorted(index[k], key=lambda e: e["slug"]):
+            if e["slug"] in seen:
+                continue
+            seen.add(e["slug"])
+            uniq.append(e)
+        index[k] = uniq
+    return index
+
+
+def _all_investigation_declared_inputs(ws_root: Path) -> dict:
+    """Union of every investigation's declared ``datasets`` + ``expert_docs``.
+
+    Back-compat: older workspaces scope these under
+    ``investigations/<slug>/investigation.yaml``'s ``inputs:`` block. The repo-wide
+    Resources page folds them in beside the workspace.yaml-level ones so they all
+    show together. Best-effort; a malformed investigation is skipped."""
+    from viva_superpowers.investigation_inputs import investigation_inputs
+    datasets: list = []
+    expert_docs: list = []
+    try:
+        inv_dir = WorkspacePaths.load(ws_root).dir("investigations")
+    except Exception:  # noqa: BLE001
+        return {"datasets": datasets, "expert_docs": expert_docs}
+    if not inv_dir.is_dir():
+        return {"datasets": datasets, "expert_docs": expert_docs}
+    for d in sorted(p for p in inv_dir.iterdir() if p.is_dir()):
+        if not (d / "investigation.yaml").is_file():
+            continue
+        try:
+            inp = investigation_inputs(ws_root, d.name, repo_fallback=False)
+        except Exception:  # noqa: BLE001
+            continue
+        datasets.extend(inp.get("datasets") or [])
+        expert_docs.extend(inp.get("expert_docs") or [])
+    return {"datasets": datasets, "expert_docs": expert_docs}
+
+
+def _dedupe_named(items: list) -> list:
+    """De-duplicate normalized dataset / expert-doc dicts by (name, path|url),
+    preserving first-seen order (workspace-level entries come before folded-in
+    investigation ones)."""
+    seen: set = set()
+    out: list = []
+    for it in items:
+        it = it if isinstance(it, dict) else {"name": str(it)}
+        key = (it.get("name") or "", it.get("path") or it.get("url") or "")
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(it)
+    return out
+
+
 def build_inputs(ws_root: Path, slug: Optional[str] = None) -> dict:
     """GET /api/inputs builder.
 
     Returns the loaded investigation's owned inputs (the investigation whose
     slug matches the current git branch, or ``slug`` when given), the repo-wide
-    global inputs (workspace.yaml ``datasets`` + parsed BibTeX references), and
-    that current slug.  Mirrors the SimulationsDB current-investigation-first
-    layout.
+    global inputs (workspace.yaml ``datasets`` + parsed BibTeX references +
+    top-level ``expert_docs``), and that current slug.  Mirrors the SimulationsDB
+    current-investigation-first layout.
 
     Mirrors ``server._inputs_payload`` parameterised on ``ws_root``; the
     current-branch slug comes from ``lib.investigation_status.current_branch_slug``.
     """
-    from vivarium_workbench.lib.investigation_inputs import investigation_inputs
+    from viva_superpowers.investigation_inputs import investigation_inputs
     from vivarium_workbench.lib.investigation_status import current_branch_slug
     from vivarium_workbench.lib.report import _parse_bib_entries, _enrich_with_file_info
 
@@ -651,6 +810,51 @@ def build_inputs(ws_root: Path, slug: Optional[str] = None) -> dict:
     investigation["datasets"] = [_norm_input(d) for d in (investigation.get("datasets") or [])]
     investigation["expert_docs"] = [_norm_input(d) for d in (investigation.get("expert_docs") or [])]
 
+    # Repo-wide expert docs: workspace.yaml top-level `expert_docs` (the same
+    # list lint counts and `search_expert_docs` reads). Normalized like the
+    # investigation ones (ensure name + path) so the Resources page can render a
+    # repo-wide "Expert docs" block beside datasets + references. Dict extras
+    # (description, contributor, sha256) pass through for display.
+    global_block["expert_docs"] = [_norm_input(d) for d in (ws.get("expert_docs") or [])]
+
+    # --- Unify into repo-wide resources ---------------------------------------
+    # The Resources page shows ONE repo-wide set (no separate "this
+    # investigation's sources" section). Fold every investigation's declared
+    # datasets + expert_docs into the global block so older workspaces that
+    # scope resources under investigations/<slug>/investigation.yaml still show
+    # them all together (back-compat). References already come from the shared
+    # papers.bib, so they need no folding — only annotation (below).
+    try:
+        folded = _all_investigation_declared_inputs(ws_root)
+    except Exception:  # noqa: BLE001
+        folded = {"datasets": [], "expert_docs": []}
+    global_block["datasets"] = _dedupe_named(
+        list(global_block.get("datasets") or [])
+        + [_norm_input(d) for d in folded.get("datasets") or []]
+    )
+    global_block["expert_docs"] = _dedupe_named(
+        list(global_block.get("expert_docs") or [])
+        + [_norm_input(d) for d in folded.get("expert_docs") or []]
+    )
+
+    # Annotate each reference with the studies that cite it (bib key -> studies),
+    # for the Resources page's clickable "Cited by" chips. Applied to both the
+    # global references and the (back-compat) investigation references.
+    try:
+        cite_index = _study_citation_index(ws_root)
+    except Exception:  # noqa: BLE001
+        cite_index = {}
+
+    def _attach_cited_by(ref: Any) -> Any:
+        if isinstance(ref, dict):
+            k = ref.get("key") or ref.get("bib_key")
+            if k and k in cite_index:
+                ref["cited_by"] = cite_index[k]
+        return ref
+
+    global_block["references"] = [_attach_cited_by(r) for r in (global_block.get("references") or [])]
+    investigation["references"] = [_attach_cited_by(r) for r in (investigation.get("references") or [])]
+
     return {"investigation": investigation, "global": global_block, "current": current}
 
 
@@ -679,6 +883,17 @@ def _federated_investigation_detail(ws_root: Path, name: str):
             if d.name == name or spec.get("name") == name:
                 return spec, lw, f
     return None
+
+
+def _resolve_bib_references(ws_root: Path) -> dict:
+    """``{bibkey: {label, title, author, year, url}}`` from references/papers.bib,
+    for the investigation page's citation chips. Best-effort → {} on any error so
+    the page still renders (chips then fall back to the bare bibkey)."""
+    try:
+        from vivarium_workbench.lib.investigation_report import _load_references
+        return _load_references(Path(ws_root), WorkspacePaths.load(Path(ws_root))) or {}
+    except Exception:
+        return {}
 
 
 def build_iset_detail(ws_root: Path, name: str) -> Optional[dict]:
@@ -737,11 +952,15 @@ def build_iset_detail(ws_root: Path, name: str) -> Optional[dict]:
     from vivarium_workbench.lib.run_commands import study_run_commands  # noqa: PLC0415
     from vivarium_workbench.lib.composite_lookup import (  # noqa: PLC0415
         composite_steps_index, baseline_steps_for_study,
+        composite_provenance_index, baseline_provenance_for_study,
     )
 
     # Composite default_n_steps map (best-effort) → a `--steps N` hint on each
     # study's run command, N being its baseline composite's natural run length.
     _steps_index = composite_steps_index(ws_root)
+    # Composite modeling-provenance map (methods/fidelity) → the graph card's
+    # "Methods · Simulations" block. Best-effort ({} on discovery failure).
+    _prov_index = composite_provenance_index(ws_root)
     _study_step_values: list[int] = []
 
     def _normalize_parents(study_spec: dict) -> list:  # type: ignore[return]
@@ -761,7 +980,12 @@ def build_iset_detail(ws_root: Path, name: str) -> Optional[dict]:
         try:
             study_spec = load_spec(sp)
         except InvestigationSpecError as e:
-            studies_out.append({"name": slug, "status": "invalid", "error": str(e)})
+            # A study whose spec doesn't fully validate yet (e.g. a *planned*
+            # study with an unbuilt baseline) must not render as "⊘ Failed" nor
+            # roll its investigation up to failed — recover its true neutral
+            # execution state from the raw YAML. "failed" stays reserved for a
+            # study that actually ran and failed.
+            studies_out.append(_unloadable_study_node(sp, slug, str(e)))
             continue
 
         sim_set = study_spec.get("simulation_set") or []
@@ -849,6 +1073,59 @@ def build_iset_detail(ws_root: Path, name: str) -> Optional[dict]:
             _count_split = verdict_count_split(study_spec)
         except Exception:  # noqa: BLE001
             _count_split = None
+
+        # --- "Methods · Simulations" graph-card projection ---------------------
+        # Raw baseline composite id (from study_spec["baseline"][0].composite),
+        # not the `baseline_source` label. Empty string when undeclared.
+        _baseline_list = study_spec.get("baseline") or []
+        _baseline_composite = ""
+        if isinstance(_baseline_list, list) and _baseline_list and isinstance(_baseline_list[0], dict):
+            _baseline_composite = (_baseline_list[0].get("composite") or "").strip()
+        # Methods + fidelity resolved from the baseline composite's GeneratorEntry
+        # (via the composite-lookup provenance index). Degrade to empty.
+        _prov = baseline_provenance_for_study(study_spec, _prov_index) or {}
+        _methods = list(_prov.get("methods") or [])
+        _fidelity = _prov.get("fidelity") or ""
+        # Behavior-tests pass/fail summary from the canonical (pure) verdict
+        # builder — {passed, total} + a small per-test list for the glyph row.
+        _beh_summary: dict = {"passed": 0, "total": 0, "tests": []}
+        try:
+            from vivarium_workbench.lib.behavior_test_card import (  # noqa: PLC0415
+                build_behavior_tests_verdict,
+            )
+            _bv = build_behavior_tests_verdict(study_spec)
+            _beh_summary = {
+                "passed": int(_bv.get("n_pass") or 0),
+                "total": int(_bv.get("n_total") or 0),
+                "tests": [
+                    {"name": str(r.get("name") or ""),
+                     "passed": str(r.get("result") or "").upper() == "PASS"}
+                    for r in (_bv.get("tests") or [])
+                ],
+            }
+        except Exception:  # noqa: BLE001
+            pass
+        # Runs summary: {count, status, n_steps, emitter}. Count from the same
+        # helper as n_runs; latest status/n_steps/emitter from the run registry
+        # (newest row), all best-effort + degrade-gracefully.
+        _runs_summary: dict = {"count": n_runs_for_study}
+        try:
+            from vivarium_workbench.lib.study_spec import read_runs_db_for_study  # noqa: PLC0415
+            _rows = read_runs_db_for_study(ws_root, study_spec["name"])
+            if _rows:
+                _latest = _rows[0]
+                _params = _latest.get("params")
+                _lp = _params if isinstance(_params, dict) else {}
+                _emitter = _lp.get("emitter") or _lp.get("emitter_address")
+                if _latest.get("status"):
+                    _runs_summary["status"] = _latest.get("status")
+                if _latest.get("n_steps") is not None:
+                    _runs_summary["n_steps"] = _latest.get("n_steps")
+                if isinstance(_emitter, str) and _emitter:
+                    _runs_summary["emitter"] = _emitter
+        except Exception:  # noqa: BLE001
+            pass
+
         studies_out.append({
             "name":                  study_spec["name"],
             "status":                raw_status,
@@ -860,8 +1137,24 @@ def build_iset_detail(ws_root: Path, name: str) -> Optional[dict]:
             "n_interventions":       len(study_spec.get("interventions") or []),
             "n_runs":                n_runs_for_study,
             "baseline_source":       _format_baseline_source(study_spec),
+            # "Methods · Simulations" graph-card projection (band-2 semantic zoom).
+            "baseline_composite":    _baseline_composite,
+            "methods":               _methods,
+            "fidelity":              _fidelity,
+            "behavior_tests":        _beh_summary,
+            "runs":                  _runs_summary,
             "parent_studies":        _normalize_parents(study_spec),
             "n_behaviors":           len(beh_tests),
+            # Planning fields for the graph node's full-magnification "Plan"
+            # layer (semantic zoom band 2): the design a study declares before
+            # any composite is built.
+            "proposed_mechanisms":   study_spec.get("proposed_mechanisms") or [],
+            "proposed_models_methods": study_spec.get("proposed_models_methods") or [],
+            "contract":              study_spec.get("contract") or {},
+            "behavior_test_names":   [
+                t.get("name") for t in beh_tests
+                if isinstance(t, dict) and t.get("name")
+            ],
             "n_readouts":            len(readouts),
             "n_requirements":        len(_normalize_requirements(
                 study_spec.get("implementation_requirements")
@@ -880,6 +1173,13 @@ def build_iset_detail(ws_root: Path, name: str) -> Optional[dict]:
             "evaluation_status":     study_spec.get("evaluation_status"),
             "gate_status":           study_spec.get("gate_status"),
             "expert_review_status":  study_spec.get("expert_review_status"),
+            # Two-axis ontology — the graph card reads these directly. execution
+            # is always derived (every card gets a Progress pill); verdict is set
+            # only when authored or derivable (else the card shows "pending").
+            # Same derivation as the typed graph builder (shared study_ontology).
+            "execution_status":      _derive_execution_status(study_spec, raw_status),
+            "verdict":               _derive_verdict(study_spec),
+            "evidence_tier":         study_spec.get("evidence_tier"),
             # viva-superpowers #285 — the split verdict ledger (or None).
             "verdict_count_split":   _count_split,
             # Spine A2: persisted coded gate_evaluator.
@@ -931,9 +1231,114 @@ def build_iset_detail(ws_root: Path, name: str) -> Optional[dict]:
     except Exception:  # noqa: BLE001
         pass
 
+    # Campaign plan docs — the expert dossiers that lay out the investigation's
+    # plan/roadmap. Merge the top-level ``expert_docs`` (repo-level list, often
+    # bare names) with ``inputs.expert_docs`` (the investigation-scoped list,
+    # which carries the path to e.g. the Scientific Enrichment Plan). Normalize
+    # each to ``{name, path?, description?}`` and de-dupe by (name, path) so the
+    # decision cockpit can link the plan directly. Keeps the authored order,
+    # preferring the entry that carries a path.
+    def _norm_doc(item: Any) -> dict:
+        if isinstance(item, str):
+            return {"name": item.rsplit("/", 1)[-1] or item, "path": None}
+        if isinstance(item, dict):
+            out = {"name": item.get("name") or "", "path": item.get("path") or None}
+            if not out["name"]:
+                out["name"] = (str(out["path"]).rsplit("/", 1)[-1] if out["path"] else "(unnamed)")
+            if item.get("description"):
+                out["description"] = item.get("description")
+            return out
+        return {"name": str(item), "path": None}
+
+    # Plan-progress board: derive live gate (A→E) status from the investigation's
+    # plan_gates block + member-study state, so the page shows where the campaign
+    # stands against its own cumulative-gate plan. Empty [] when no plan_gates.
+    #
+    # A gate names its member studies explicitly; those may not all be in the
+    # investigation's `studies:` roster loaded above (e.g. a spine study wired into
+    # plan_gates before it joins the roster). Resolve any such member directly so
+    # the board reflects true state instead of silently reading "pending".
+    from vivarium_workbench.lib.plan_board import build_plan_board  # noqa: PLC0415
+    _plan_gates = spec.get("plan_gates") or []
+    _board_studies = {s.get("name"): s for s in studies_out if s.get("name")}
+    _gate_member_specs: dict = {}
+    _gate_members = {
+        m for g in _plan_gates for m in ((g or {}).get("member_studies") or [])
+    }
+    for _slug in _gate_members:
+        try:
+            _sp = study_wp.study_dir(_slug, must_exist=True) / "study.yaml"
+        except FileNotFoundError:
+            _sp = study_wp.investigations / _slug / "spec.yaml"
+        if not _sp.is_file():
+            continue
+        try:
+            _ss = load_spec(_sp)
+        except InvestigationSpecError:
+            continue
+        _gate_member_specs[_slug] = _ss
+        _board_studies.setdefault(_slug, {
+            "name": _ss.get("name") or _slug,
+            "gate_status": _ss.get("gate_status"),
+            "findings": _ss.get("findings") or [],
+        })
+
+    plan_board: list = []
+    if _plan_gates:
+        # Prefer the workspace's OWN authoritative plan-progress derivation when it
+        # ships one — `<package_path>.plan_progress.build_plan_progress(investigation,
+        # studies)` — so the workbench board and the workspace tell exactly the same
+        # story (single source of truth, no duplicate-logic drift). Falls back to the
+        # generic build_plan_board for workspaces without one. Best-effort + guarded:
+        # any import/call failure degrades to the generic board.
+        try:
+            _wsy = ws_root / "workspace.yaml"
+            _pkg = None
+            if _wsy.is_file():
+                _pkg = (yaml.safe_load(_wsy.read_text(encoding="utf-8")) or {}).get("package_path")
+            # Load the derivation module BY FILE PATH (not import_module), so the
+            # workspace package's heavy __init__ (optional sim deps) can't break the
+            # board — the derivation is required to be self-contained pure logic.
+            _pp_path = (ws_root / _pkg.replace(".", "/") / "plan_progress.py") if _pkg else None
+            if _pp_path and _pp_path.is_file():
+                import importlib.util  # noqa: PLC0415
+                _ps = importlib.util.spec_from_file_location(
+                    "_vwb_workspace_plan_progress", _pp_path)
+                if _ps is not None and _ps.loader is not None:
+                    _ppmod = importlib.util.module_from_spec(_ps)
+                    _ps.loader.exec_module(_ppmod)
+                    _ppfn = getattr(_ppmod, "build_plan_progress", None)
+                    if callable(_ppfn):
+                        _rows = _ppfn(spec, _gate_member_specs)
+                        if isinstance(_rows, list) and _rows:
+                            plan_board = _rows
+        except Exception:  # noqa: BLE001
+            plan_board = []
+        if not plan_board:
+            plan_board = build_plan_board(_plan_gates, _board_studies)
+
+    _inputs_block = spec.get("inputs")
+    if not isinstance(_inputs_block, dict):
+        _inputs_block = {}
+    _campaign_raw = list(spec.get("expert_docs") or []) + list(_inputs_block.get("expert_docs") or [])
+    campaign_docs: list[dict] = []
+    _seen_docs: dict = {}
+    for _d in _campaign_raw:
+        nd = _norm_doc(_d)
+        key = nd["name"]
+        prev = _seen_docs.get(key)
+        if prev is None:
+            _seen_docs[key] = nd
+            campaign_docs.append(nd)
+        elif nd.get("path") and not prev.get("path"):
+            # A later entry carries a path the earlier bare-name one lacked —
+            # upgrade in place so the doc links instead of rendering flat.
+            prev.update({k: v for k, v in nd.items() if v})
+
     return {
         "name":                spec.get("name", name),
         "title":               spec.get("title", spec.get("name", name)),
+        "campaign_docs":       campaign_docs,
         "description":         spec.get("description", ""),
         "lead":                spec.get("lead", ""),
         "at_a_glance":         spec.get("at_a_glance") or [],
@@ -954,8 +1359,20 @@ def build_iset_detail(ws_root: Path, name: str) -> Optional[dict]:
         "computed_acceptance": computed_acceptance,
         "executive":           spec.get("executive") or {},
         "scientific_argument": spec.get("scientific_argument") or {},
+        # Comparative framing for the rigor scorecard — the interpretive lenses
+        # this investigation adjudicates among (each {name, relation}). Dropped
+        # before this passthrough, so the investigation page never showed it.
+        "competing_frameworks": spec.get("competing_frameworks") or [],
+        # The origin-of-cells thesis as cited claims (each {claim, cites}); the
+        # investigation page renders these with citation chips so the top-level
+        # argument traces to its sources.
+        "key_claims":          spec.get("key_claims") or [],
         "references":          (spec.get("inputs") or {}).get("references") or [],
+        # Resolved bibkey → {label, title, author, year, url} from references/
+        # papers.bib, so citation chips read "Kelley 2001" and link to a source.
+        "references_resolved": _resolve_bib_references(ws_root),
         "proposed_inputs":     spec.get("proposed_inputs") or {},
+        "plan_board":          plan_board,
         "studies":             studies_out,
         # Investigation-level run length hint (the longest member study's baseline
         # composite run) → the `vwb run investigation <slug> --steps N` chip.
