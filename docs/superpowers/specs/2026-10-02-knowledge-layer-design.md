@@ -1,6 +1,6 @@
 # Knowledge layer: discourse graph, model specification, canvas, and a shared MIRA store
 
-**Status:** design + working mockups on branch `akamatsu/knowledge-layer-mockups` (local only). Not for merge as is. Revised 2026-10-02 after the first review: the store now has a write side (the *local discourse graph*, §4.8), evidence carries its data artifact (§5.6), and the board is filled from an offline tldraw file (§5.3).
+**Status:** design + illustrative mockups, shared on a dedicated review branch (2026-10-26). Not for merge as is. What works, what is a stand-in, what only works locally, and the proposed roadmap: [`docs/knowledge-layer/README.md`](../../knowledge-layer/README.md), which supersedes §6 below where they differ. Revised 2026-10-02 after the first review: the store now has a write side (the *local discourse graph*, §4.8), evidence carries its data artifact (§5.6), and the board is filled from an offline tldraw file (§5.3).
 **Author:** Matt Akamatsu (with Claude Code), 2026-10-02.
 **Worked example throughout:** the v1 basement-membrane model of the AICS lumenoid collaboration (investigation `basement-membrane` in the `viva-smoldyn` workspace).
 
@@ -330,7 +330,7 @@ Unchanged in spirit from the graph's own practice; the store makes each one a re
 
 ## 9. Testing
 
-`tests/test_knowledge_layer.py` (26 tests): the tier rubric, each lint rule, relation indexing, overlay merge, grammar resolution, the evidence context, the tldraw reader and merge (against a `.tldraw` file built in the test), every write operation and its refusals, the chain, and the routes through FastAPI's test client. Everything runs against a small synthetic store in a temporary directory; no test depends on the basement-membrane data.
+`tests/test_knowledge_layer.py` (28 tests): the tier rubric, each lint rule, relation indexing, overlay merge, grammar resolution, the evidence context, the tldraw reader and merge (against a `.tldraw` file built in the test), every write operation and its refusals, the chain, the routes through FastAPI's test client, and that the in-app assistant cannot reach the accept/reject route. Everything runs against a small synthetic store in a temporary directory; no test depends on the basement-membrane data.
 
 ## 10. Open questions
 

@@ -1,10 +1,15 @@
 // knowledge.js — Knowledge layer mockup: the Graph, Spec, Canvas and MIRA store pages.
 //
+// STATUS: illustrative mockup, not production code. Status and roadmap:
+// docs/knowledge-layer/README.md. Lines marked "MOCKUP:" are stand-ins.
+//
 // Each page is a view of the workspace MIRA store (mira/), built server-side by
 // lib/knowledge_views.py and fetched from /api/knowledge/* and /api/mira/*. The
 // browser only renders; it derives nothing (tiers, lint and joins come from the
-// server). Write actions are NOT wired: every such button carries data-kn-mock
-// and shows the route it would call.
+// server). The review queue's Accept / Reject are real writes (POST
+// /api/mira/promote). MOCKUP: every other write button (Pull, Push, Re-read
+// board, Scaffold study, Attach data, Import runs) carries data-kn-mock, is drawn
+// dashed with a "mockup" tag, and only shows the route it would call.
 //
 // Design: docs/superpowers/specs/2026-10-02-knowledge-layer-design.md
 // Exposed as window.Knowledge = { load(pageId), openNode(id) }.
@@ -133,9 +138,59 @@
       </div></div>`;
   }
 
+  // MOCKUP: what each page shows that is working code, what is illustrative (a stand-in or
+  // not built), and what only works on the machine that pinned the data. Keep this in step
+  // with docs/knowledge-layer/README.md, which is the full status and roadmap.
+  const PAGE_STATUS = {
+    graph: {
+      works: ['claims, evidence and requests read from the store, with support levels computed from their supports / opposes relations',
+              '*Accept* and *Reject* in the review queue write to the local graph and are logged'],
+      mock: ['the graph content is one Roam subtree pinned by hand on a fixed date, not a live connection',
+             'records chipped *staged for the mockup* were written by a script standing in for agents',
+             '*Push to graph* only names the route it would call'],
+      local: ['*Accept* is recorded under this machine\'s `git config user.name` (no sign-in)',
+              'figures come from a git-ignored local cache'],
+    },
+    spec: {
+      works: ['inputs, readouts, decisions, requests and stages read from the pinned specification',
+              'each binding says whether its workspace study exists; the spec lint (L1–L9) runs on every load'],
+      mock: ['bindings come from a hand-written `mira/bindings.yaml`, not from `study.yaml`',
+             'the decision register runs beside the workbench\'s own Open decisions instead of feeding them',
+             '*Scaffold study*, *Attach data* and *Import runs* only name the route they would call'],
+      local: ['the specification is a Roam export pinned by hand; nothing re-checks it against the live graph'],
+    },
+    canvas: {
+      works: ['pages, node boxes, arrows and nesting read as structure, each box joined to its store record and status'],
+      mock: ['a Roam canvas is read through an MCP server in a separate agent session, not by the workbench',
+             '*Re-read board* only names the route it would call'],
+      local: ['the offline board is a `.tldraw` file read once from one person\'s disk',
+              'board images come from a git-ignored local cache'],
+    },
+    store: {
+      works: ['records listed by class, graph and text',
+              'propose / submit / revise / promote validate a whole batch, write it, and append to a hash-chained log; a stale write is refused (409)'],
+      mock: ['*Pin* and *Push* are designed, not built (see the API table)',
+             'agent accounts are written by scripts, not by workbench agents',
+             'full MIRA schema (SHACL) validation runs when the store is seeded, not on each write'],
+      local: ['one file-backed store per workspace, serialised by a single server process',
+              'accounts are self-declared; nothing authenticates who accepts a candidate'],
+    },
+  };
+
+  function mockbar(view) {
+    const s = PAGE_STATUS[view];
+    if (!s) return '';
+    const row = (label, cls, items) => `<div class="kn-mock-row ${cls}"><span class="kn-mock-label">${label}</span><ul>${
+      items.map((t) => `<li>${inline(t.replace(/\*([^*]+)\*/g, '__$1__'))}</li>`).join('')}</ul></div>`;
+    return `<div class="kn-mockbar" role="note">
+      <div class="kn-mock-title"><strong>Illustrative mockup.</strong> Not production code. The full status and roadmap are in <code>docs/knowledge-layer/README.md</code>.</div>
+      ${row('Works', 'works', s.works)}${row('Illustrative', 'mock', s.mock)}${row('Local only', 'local', s.local)}
+    </div>`;
+  }
+
   function shell(view, title, sub, pinHtml, body) {
     return `<div class="kn-head"><div><h2>${esc(title)}</h2><p class="kn-sub">${sub}</p></div>${pinHtml || ''}</div>
-      <div class="kn-mockbar"><strong>Mockup.</strong> Reads and writes the workspace MIRA store (<code>mira/</code>), a local stand-in for a discourse-graph database. Nothing reaches the upstream graph: <em>Pull</em> and <em>Push</em> only name the route they would call.</div>
+      ${mockbar(view)}
       ${body}`;
   }
 

@@ -1,4 +1,5 @@
 /* knowledge.css — Knowledge layer mockup pages (Graph, Spec, Canvas, MIRA store).
+   STATUS: illustrative mockup; see docs/knowledge-layer/README.md.
    Everything is scoped under .kn so nothing here restyles existing pages.
    Design: docs/superpowers/specs/2026-10-02-knowledge-layer-design.md */
 
@@ -49,10 +50,19 @@ body.snapshot #viv-rail-knowledge{ display:none }
 }
 .kn-pin strong{ color:var(--kn-fg); font-weight:600 }
 .kn-pin-row{ display:flex; gap:8px; align-items:center; flex-wrap:wrap }
+/* MOCKUP status strip: what on this page works, what is illustrative, what is local only. */
 .kn-mockbar{
-  font-size:0.8em; padding:5px 10px; border-radius:5px; margin-bottom:14px;
-  background:var(--kn-weak-bg); color:var(--kn-weak); border:1px solid transparent;
+  font-size:0.8em; padding:7px 10px; border-radius:5px; margin-bottom:14px;
+  background:var(--kn-weak-bg); color:var(--kn-fg); border:1px solid var(--kn-weak);
 }
+.kn-mock-title{ color:var(--kn-weak); margin-bottom:4px }
+.kn-mock-row{ display:grid; grid-template-columns:7.5em 1fr; gap:8px; align-items:baseline }
+.kn-mock-row ul{ margin:0; padding-left:1.1em }
+.kn-mock-row li{ margin:1px 0 }
+.kn-mock-label{ font-weight:700; font-size:0.92em; letter-spacing:0.02em }
+.kn-mock-row.works .kn-mock-label{ color:var(--kn-solid) }
+.kn-mock-row.mock .kn-mock-label{ color:var(--kn-weak) }
+.kn-mock-row.local .kn-mock-label{ color:var(--kn-opposed) }
 .kn-empty{ padding:40px 20px; text-align:center; color:var(--kn-muted); border:1px dashed var(--kn-line); border-radius:8px }
 
 .kn-card{ background:var(--kn-card); border:1px solid var(--kn-line); border-radius:8px; padding:14px 16px; margin-bottom:14px }
@@ -79,6 +89,12 @@ body.snapshot #viv-rail-knowledge{ display:none }
 }
 .kn-btn:hover{ border-color:var(--kn-accent); color:var(--kn-accent) }
 .kn-btn[disabled]{ opacity:0.5; cursor:not-allowed }
+/* MOCKUP: a button that only names the route it would call */
+.kn-btn[data-kn-mock]{ border-style:dashed; color:var(--kn-muted) }
+.kn-btn[data-kn-mock]::after{
+  content:"mockup"; margin-left:6px; font-size:0.78em; font-weight:600; padding:0 4px; border-radius:3px;
+  background:var(--kn-weak-bg); color:var(--kn-weak);
+}
 .kn-btn.primary{ background:var(--kn-accent-soft); border-color:transparent; color:var(--kn-accent); font-weight:600 }
 .kn-seg{ display:inline-flex; border:1px solid var(--kn-line); border-radius:6px; overflow:hidden }
 .kn-seg button{ appearance:none; border:0; background:var(--kn-card); color:var(--kn-muted); font:inherit; font-size:0.84em; padding:4px 10px; cursor:pointer }

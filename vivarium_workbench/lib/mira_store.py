@@ -6,8 +6,17 @@ index and answers the questions the knowledge pages ask: what class is this
 record, which relations touch it, and how well supported is this claim.
 
 Design: docs/superpowers/specs/2026-10-02-knowledge-layer-design.md (§4).
-Only the read side exists; ``propose`` / ``promote`` / ``pin`` / ``push`` are
-designed there and not implemented.
+The write side (propose / submit / revise / promote) is lib/mira_writes.py;
+``pin`` and ``push`` are designed there and not implemented.
+
+STATUS — illustrative mockup (status and roadmap: docs/knowledge-layer/README.md)
+  Works:       loads the store, merges overlays by @id, indexes nodes and reified
+               relations, resolves node types from the copied grammar, computes
+               support tiers. Covered by tests/test_knowledge_layer.py.
+  Stand-in:    MOCKUP — JSON-LD files on disk stand in for a discourse-graph / MIRA
+               database; the imported graphs are hand-made pins of an upstream graph.
+  Local only:  the store is the workspace's ``mira/`` folder; figures and board
+               images it points at are cached in git-ignored ``assets/``.
 """
 from __future__ import annotations
 

@@ -16,6 +16,13 @@ Board conventions understood (those of the Lumenoid boards):
   * an arrow bound at both ends, with a label, is a relation between two boxes.
 
 Design: docs/superpowers/specs/2026-10-02-knowledge-layer-design.md (§5.3).
+
+STATUS — illustrative mockup (status and roadmap: docs/knowledge-layer/README.md)
+  Works:       reads a ``.tldraw`` file into board structure plus its images;
+               tested against a board built in tests/test_knowledge_layer.py.
+  Stand-in:    MOCKUP — the conventions above are one team's (the Lumenoid boards);
+               the board is read once by the seed script, with no sync back.
+  Local only:  the ``.tldraw`` file is whatever path the seed script is given.
 """
 from __future__ import annotations
 

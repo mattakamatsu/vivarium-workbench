@@ -10,6 +10,13 @@ sorts every result into *known MIRA defect*, *declared extension* or
 report with ``ran: False``.
 
 Design: docs/superpowers/specs/2026-10-02-knowledge-layer-design.md (§4.5).
+
+STATUS — illustrative mockup (status and roadmap: docs/knowledge-layer/README.md)
+  Works:       runs MIRA's shapes and buckets each result when pyshacl is present.
+  Stand-in:    MOCKUP — called only by scripts/seed_knowledge_demo.py at seed time.
+               Writes get the plain-Python profile checks in lib/mira_writes.py
+               instead; pyshacl is not a workbench dependency, and the known-defect
+               list tracks MIRA draft 0.1.
 """
 from __future__ import annotations
 

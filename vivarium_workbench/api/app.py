@@ -516,7 +516,7 @@ _OPENAPI_TAGS = [
     },
     {
         "name": "Knowledge layer (mockup)",
-        "description": "Read-only views over the workspace MIRA store (mira/): discourse graph, model specification, canvas. See docs/superpowers/specs/2026-10-02-knowledge-layer-design.md.",
+        "description": "Illustrative mockup. Views over the workspace MIRA store (mira/) — discourse graph, model specification, canvas — and the local discourse graph's write routes (propose / submit / revise / promote). File-backed, no sign-in; pin and push are not built. Status and roadmap: docs/knowledge-layer/README.md.",
     },
     {
         "name": "Data, inputs & references",
@@ -2953,6 +2953,9 @@ def create_app() -> FastAPI:
     # docs/superpowers/specs/2026-10-02-knowledge-layer-design.md and not built.
     # Read routes return HTTP 200 with ``available: false`` when the workspace
     # has no store.
+    # STATUS: illustrative mockup — these routes work against a file-backed store
+    # with self-declared accounts (no sign-in). Status, what is a stand-in, and the
+    # roadmap: docs/knowledge-layer/README.md.
     # -----------------------------------------------------------------------
     @app.get("/api/knowledge/graph", tags=["Knowledge layer (mockup)"],
              summary="Discourse-graph view: claims with support tiers, evidence, backlog, write-back queue")

@@ -5,6 +5,17 @@ side files in ``mira/`` — no network, no writes. The browser renders what thes
 return; it derives nothing itself.
 
 Design: docs/superpowers/specs/2026-10-02-knowledge-layer-design.md (§5).
+
+STATUS — illustrative mockup (status and roadmap: docs/knowledge-layer/README.md)
+  Works:       the Graph, Spec, Canvas and MIRA store payloads, the spec lint
+               (L1–L9), canvas joins and the API table. Covered by
+               tests/test_knowledge_layer.py.
+  Stand-in:    MOCKUP — spec bindings are read from a hand-written
+               ``mira/bindings.yaml`` (design §8 step 7 moves them into study.yaml);
+               the decision register is the pinned spec's own, not the workbench's
+               ``decisions_needed`` / ``expert_questions``; pins are recorded by hand
+               in ``mira/pins.json``.
+  Local only:  every payload is read from the workspace's ``mira/`` folder.
 """
 from __future__ import annotations
 
@@ -15,7 +26,8 @@ from vivarium_workbench.lib import mira_store as ms
 from vivarium_workbench.lib import mira_writes as mw
 from vivarium_workbench.lib.mira_store import Store, as_list, types_of
 
-#: The store's API surface, as listed on the MIRA store page.
+#: The store's API surface, as listed on the MIRA store page. ``live: False`` marks
+#: a MOCKUP route: designed, named on the page, not built.
 API_SURFACE = [
     {"method": "GET", "route": "/api/mira/summary", "who": "all", "live": True,
      "does": "counts, named graphs, pins, validation, transactions"},
@@ -169,6 +181,8 @@ def _board_id(shape: dict) -> Optional[str]:
 
 
 def _pin(root: Path) -> dict:
+    # MOCKUP: pins.json is written by the seed script from a pull made outside the
+    # workbench (an agent session with Roam access); there is no Pull route yet.
     pins = ms.read_json(root / "pins.json", {})
     return pins if isinstance(pins, dict) else {}
 

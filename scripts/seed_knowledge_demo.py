@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Build a workspace's ``mira/`` store for the knowledge-layer mockups.
 
+STATUS: MOCKUP tooling (status and roadmap: docs/knowledge-layer/README.md). This
+script is the stand-in for the designed Pin route: a person pulls the upstream
+graph and board in an agent session that has Roam access, saves the pulls as files,
+and seeds the store from them. Nothing in the workbench re-pins.
+
 Assembles, from files kept outside this repository:
   * a MIRA JSON-LD export of a model specification  → graph/imported/<source>.jsonld
   * a demo directory holding

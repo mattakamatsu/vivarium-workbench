@@ -16,8 +16,17 @@ error, then appends one row to ``mira/tx.jsonl``. Rows are hash-chained
 to be told (409) when someone else wrote first. A refusal is logged too.
 
 Design: docs/superpowers/specs/2026-10-02-knowledge-layer-design.md (§4).
-This is a single-process, file-backed stand-in for a real discourse-graph or
-MIRA database: the lock below serialises writers within one server.
+
+STATUS — illustrative mockup (status and roadmap: docs/knowledge-layer/README.md)
+  Works:       propose / submit / revise / promote / write_node, batch checks
+               V1–V7, the hash-chained log, 409 on a stale ``expected_head``.
+               Covered by tests/test_knowledge_layer.py.
+  Stand-in:    MOCKUP — a single-process, file-backed stand-in for a real
+               discourse-graph or MIRA database: the lock below serialises writers
+               within one server only, and accounts are self-declared records (see
+               ``account`` and ``local_person``), so nothing authenticates who writes
+               or who accepts. ``pin`` and ``push`` are not built.
+  Local only:  writes land in the workspace's ``mira/graph/`` files.
 """
 from __future__ import annotations
 
@@ -33,6 +42,8 @@ from typing import Any, Optional
 from vivarium_workbench.lib import mira_store as ms
 from vivarium_workbench.lib.mira_store import Store, as_list, types_of
 
+# MOCKUP: serialises writers within this process only. Two servers on one workspace
+# are kept apart solely by ``expected_head``; a real store needs its own concurrency.
 _LOCK = threading.Lock()
 MIRA_CONTEXT = "https://purl.org/mira-science/mira.jsonld"
 WB = "urn:vivarium-workbench:knowledge#"
@@ -119,6 +130,8 @@ def account(store: Store, account_id: Optional[str]) -> Optional[dict]:
         return None
     agent = next((a for a in store.nodes.values() if "Agent" in types_of(a) and a.get("account") == account_id), {})
     name = str(agent.get("name") or rec.get("accountName") or account_id)
+    # MOCKUP: kind comes from the record itself (or a name heuristic), not from a
+    # sign-in — any caller can name any account as its actor.
     kind = agent.get("wb:kind") or ("system" if not agent else "agent" if name.lower().startswith("ai agent") else "person")
     return {"id": account_id, "name": name, "account_name": str(rec.get("accountName") or name), "kind": kind}
 
@@ -130,8 +143,8 @@ def _slug(text: str) -> str:
 def local_person(ws: Path) -> dict:
     """The person at this workbench: ``git config user.name`` of the workspace.
 
-    A stand-in for real identity (the workbench's GitHub login); the account is
-    created in the shared local graph the first time it is needed.
+    MOCKUP: a stand-in for real identity (the workbench's GitHub login); the
+    account is created in the shared local graph the first time it is needed.
     """
     try:
         name = subprocess.run(["git", "-C", str(ws), "config", "user.name"], capture_output=True,

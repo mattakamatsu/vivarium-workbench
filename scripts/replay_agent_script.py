@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Replay a scripted multi-agent session against a running workbench.
 
+STATUS: MOCKUP tooling (status and roadmap: docs/knowledge-layer/README.md). No
+workbench agent calls the knowledge routes yet; this script plays them.
+
 Stands in for a multi-agent harness: each step of the script is one real HTTP
 call to the workbench's local discourse-graph API, made as one of the store's
 agent accounts. The transactions, validation results and refusals that land in
