@@ -75,6 +75,9 @@ EXCLUDED_PATHS = frozenset({
     "/api/composite-run/{run_id}/download",
     # Copies any file the server can read into the workspace (where it is served back) — a user's own action.
     "/api/expert-doc",
+    # Knowledge layer (mockup): accepting or rejecting a candidate is the human gate. Without an
+    # actor the route records the local person, so an approved model call would read as theirs.
+    "/api/mira/promote",
 })
 
 MAX_RESPONSE_CHARS = 20_000

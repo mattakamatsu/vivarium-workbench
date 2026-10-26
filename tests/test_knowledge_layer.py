@@ -549,3 +549,11 @@ def test_write_routes_and_the_agent_surface(ws_rw: Path) -> None:
     spaces = client.get("/api/knowledge/spaces").json()
     assert spaces["chain"]["ok"] and [s["kind"] for s in spaces["spaces"]][:2] == ["scratch", "shared"]
     assert client.get("/api/dg/types").json()["grammar"]["relationTypes"][0]["kind"] == "supports"
+
+
+def test_in_app_assistant_cannot_accept_candidates():
+    """Accepting or rejecting a candidate is the human gate: the model never sees the route."""
+    ai_tools = pytest.importorskip("vivarium_workbench.lib.ai_tools", exc_type=ImportError)
+    tags = ["Knowledge layer (mockup)"]
+    assert ai_tools.is_excluded("/api/mira/promote", tags, "post")
+    assert not ai_tools.is_excluded("/api/mira/propose", tags, "post")   # proposing stays approval-gated
