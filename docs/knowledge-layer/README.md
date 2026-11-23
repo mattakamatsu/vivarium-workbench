@@ -1,6 +1,6 @@
 # Knowledge layer — status, assessment and roadmap
 
-**This is an illustrative mockup, not production code.** It is shared on a dedicated branch so the workbench's maintainers and their agents can see it, run it, and decide what to build for real. As of 2026-10-26 it is merged with `main` at `e490eb1f`, and its 28 tests pass (`tests/test_knowledge_layer.py`).
+**This is an illustrative mockup, not production code.** It is shared on a dedicated branch so the workbench's maintainers and their agents can see it, run it, and decide what to build for real. As of 2026-11-23 it is merged with `main` at `9b5688cb` (0.5.8), and its 28 tests pass (`tests/test_knowledge_layer.py`). The pages sit in the reorganised left rail as a **Knowledge** group (Graph, Spec, Canvas, MIRA store) between *Explore* and the studies list.
 
 Design: [`docs/superpowers/specs/2026-10-02-knowledge-layer-design.md`](../superpowers/specs/2026-10-02-knowledge-layer-design.md). This page supersedes that document's §6 where they differ. Evidence and claim skills: [`skills/`](skills/README.md).
 
@@ -62,26 +62,38 @@ No real workspace data is in this repository. The demo store was built from file
 
 ## What the workbench already has — and where this should land
 
-The layer was built beside the workbench, not on top of it. The workbench has since grown the same ideas in its own form, so the real work is alignment, not a merge. The merge itself had two small conflicts.
+The layer was built beside the workbench, not on top of it. The workbench has since grown the same ideas in its own form, so the real work is alignment, not a merge. Merging onto 0.5.8 took one conflict (`api/app.py`, where `main` moved the workspace helpers into `api/deps.py`) and one test change (`ai_tools.is_excluded` now requires `paths=`).
 
-- **On `main` (0.4.x):**
+What follows was read from the code and commit history of `main` at `9b5688cb` on 2026-11-23. It was not exercised in depth.
+
+- **Study and investigation files (since 0.4.x):**
   - study `findings` with a status and an evidence tier
   - `expert_questions`, and an *Open decisions* section (`executive.decisions_needed`)
-  - a claim–evidence map and an evidence register in the investigation report
   - `claims.yaml` mappings made when a paper is added
-  - audit grading
-  - `followup_proposals` that seed child studies
-  - stale-run detection by generation id
-  - Its "stale finding" check means only that a next action was named but no study was seeded.
-- **On `feat/knowledge-step`:**
-  - `KnowledgeStep` derives an investigation knowledge store (Concepts and canonical Verdicts) from the study files, read-only, through `viva_superpowers.knowledge_store`
-  - Argument and Narrative views (RFC-0005)
-  - RFC-0006, which consolidates study fields onto six formal objects: one canonical `verdict` with `confidence` and `evidence_tier`, and the authored argument as a thin overlay over derived claims
+  - audit grading, `followup_proposals` that seed child studies, stale-run detection by generation id
+- **The derived knowledge store, now on `main`:**
+  - `lib/knowledge_step.py` (`KnowledgeStep`) wraps `discovery_engine.projection.knowledge.derive_knowledge` from the separate `viva-discovery-engine` package
+  - it derives Concepts and canonical Verdicts from the study files and writes a read-only `knowledge` node; it changes no `study.yaml`
+- **The discovery cycle, now on `main`:**
+  - a dockable *Cycle* panel (`static/discovery-cycle.js`) runs the engine's cycle for the open investigation: read-only analysis, or advancing in a sandbox
+  - routes under `/api/discovery-cycle/{slug}` to run, re-run a step, advance, apply, resolve and steer
+  - its own accept / reject routes, for visualization proposals and for capability gaps
+  - `/api/discovery-delta/{slug}` and `/api/evidence-integrity/{slug}` expose the per-cycle delta and an evidence-integrity ledger
+- **The argument as a readable document, now on `main`:**
+  - `/api/argument-overlay` feeds the investigation's *Findings* tab (Verdict and Narrative merged, RFC-0005): claims ordered by explanatory dependence, with verdict badges, audit gaps and evidence references
+  - the earlier claim-graph view was retired as hard to read
+  - investigation tabs are now Findings, Background, Plan and Needs attention
 
-**Proposed principle:** the derived knowledge store is the system of record for what studies found. This layer becomes the proposal and review layer on top of it:
-- agents propose candidate hypotheses, studies and results there
-- people accept a few
-- accepted records feed `study.yaml` and the upstream discourse graph
+**Two things to settle before building further:**
+
+- **"Claim" means two different things.** In the workbench a claim is derived from what a study found. In this layer a claim (CLM) is an assumption of the model, grounded in published evidence, that a specification input rests on. They should be linked, not merged: a study verdict can support or oppose a discourse-graph claim.
+- **There are now two proposal queues.** The discovery cycle accepts and rejects its own proposals (visualizations, capability gaps); this layer's review queue accepts and rejects candidate records. One queue with typed items would be better than two.
+
+**Proposed principle:** the derived knowledge store is the system of record for what studies found. This layer adds what the engine does not derive from study files:
+- the literature side of the argument: published evidence with its figure, the claims it supports or opposes, and the support level of each claim
+- the model specification those claims feed: inputs with roles, readouts with comparators, and the decision register, with lint
+- the canvas the specification was drawn on
+- a place for agents to propose candidate hypotheses, studies and results, which people accept a few of, and which then feed `study.yaml` and the upstream discourse graph
 
 It should not become a second register.
 
