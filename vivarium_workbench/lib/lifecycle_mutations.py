@@ -45,7 +45,7 @@ def _sync_parent_investigation(ws_root: Any, study_dir: Any) -> None:
     a record error must not fail a successful sync.
     """
     try:
-        from viva_superpowers import investigation_status
+        from discovery_engine.investigation import status as investigation_status
         from vivarium_workbench.lib.workspace_paths import WorkspacePaths
 
         write_acceptance = getattr(
@@ -376,7 +376,7 @@ def study_create_from_run(ws_root: Path, body: dict) -> "tuple[dict, int]":
     if not _SLUG_RE.match(name):
         return {"error": "name must be lowercase + dashes"}, 400
 
-    studies_root = Path(ws_root) / "studies"
+    studies_root = WorkspacePaths.load(Path(ws_root)).studies
     studies_root.mkdir(parents=True, exist_ok=True)
     dst = studies_root / name
     if dst.exists():
@@ -464,7 +464,7 @@ def study_sync_runs(ws_root: Path, body: dict) -> "tuple[dict, int]":
 
     Body: ``{study: <slug>}``
     """
-    from viva_superpowers import study_outcomes
+    from discovery_engine.study import outcomes as study_outcomes
     from vivarium_workbench.lib.workspace_paths import WorkspacePaths
 
     slug = (body or {}).get("study")

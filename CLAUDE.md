@@ -72,12 +72,25 @@ vivarium-workbench doctor          # exits non-zero if process-bigraph/viva-supe
 # workspace itself (between <!-- BEGIN:composites/investigations --> markers).
 # --check exits 1 if stale (wire into the workspace's CI).
 vivarium-workbench gen-readme --workspace /path/to/ws [--check]
+
+# The compose-api registry entry for a workspace (paste under `entries:` in compose-api's
+# manifest.yaml), derived from the workspace's own files and from the commit it pins: module
+# roots are the packages that commit's build ships. Refuses a dirty or unpushed HEAD, a workspace
+# that is not a repository root, and a level above `listed` without --evidence; warns about what
+# only a person can decide (dev tooling in the runtime dependencies, a pixi.toml, non-Python
+# parts). --check compares the registry's existing entry with the workspace instead (exit 1 on
+# module roots that share nothing with what it ships; the checkout's state is only a warning).
+vivarium-workbench compose-entry --workspace /path/to/ws [--registry URL|FILE] [--level tested --evidence TEXT] [--check]
 ```
 
-There is no separate build step (pure Python + static assets) and no linter
-configured in the repo. Dependencies are managed with `uv` (`uv.lock`); install
-editable with `pip install -e .` (or `uv pip install -e .`) into the venv that
-will run it. Note `bigraph-loom` and `pbg-superpowers` are direct git/path deps.
+There is no separate build step (pure Python + static assets). Linting/typing is
+enforced in CI (`.github/workflows/types.yml`): `ruff check vivarium_workbench
+vivarium_workbench_sms vivarium_dashboard`, `mypy` on the typed modules, and `lint-imports` (import-linter)
+for the package-boundary allowlist — run them the same way locally, e.g.
+`uv run ruff check vivarium_workbench vivarium_workbench_sms vivarium_dashboard` and `uv run mypy`.
+Dependencies are managed with `uv` (`uv.lock`); install editable with
+`pip install -e .` (or `uv pip install -e .`) into the venv that will run it. Note `bigraph-loom`, `viva-superpowers` (formerly pbg-superpowers) and
+`discovery-engine` are direct git/path deps.
 
 ## Architecture
 
@@ -88,18 +101,36 @@ serve` → `cli.py` → `lib/startup.serve_fastapi` → `uvicorn.run(app, ...)`.
 defined in `api/app.py` via `@app.get`/`@app.post` decorators; each backs onto a
 `lib/` function. Non-GET routes are guarded by the CSRF/origin middleware (see
 below). When adding an endpoint: add the route in `api/app.py`, put the real logic
-in a `lib/` module, and return a pydantic model where possible.
+in a `lib/` module, and return a pydantic model where possible. The route
+dependencies (`get_workspace`, `get_workspace_context`, `session_key_of`) live in
+`api/deps.py` (re-exported by `api/app.py` as the same objects), so a separate
+router module can declare routes without importing `api/app.py`.
 
 The old stdlib `BaseHTTPRequestHandler` (`server.py`, ~9.6k lines) has been
 **deleted**. All of its real logic was relocated to `lib/`, and the dashboard's
 own code + tests import from there. `server.py` is now a ~40-line **deprecation
 shim** that re-exports only six symbols still consumed by external repos
 (v2ecoli / sms-ecoli import `_json_default`/`_json_sanitize`/`_json_body`;
-pbg-superpowers imports `_build_iset_summary_for_test`/`_build_iset_detail_for_test`/
+viva-superpowers imports `_build_iset_summary_for_test`/`_build_iset_detail_for_test`/
 `_observables_for_ref`) from their new `lib` homes (`lib/json_serialize.py`,
 `lib/iset_test_shims.py`, `lib/observables_views.py`). The `dashboard_client`
 test fixture now spawns the live FastAPI app. Do **not** add new dependencies on
 `server.py` — import the `lib` homes directly.
+
+**Plugin split.** `discovery_engine` (the `discovery-engine` package) holds the investigation/study
+framework and the discovery cycle: study audit/evaluation/verdict/status, rigor,
+the report linter, the argument/knowledge/narrative projections, post-sim steps,
+and `viz_freshness`. `viva_superpowers` is the skills-first agent plugin plus the
+non-engine helpers that stayed behind (`catalog`, `feedback_import`,
+`feedback_tracking`, `chart_store`, `run_params`, `loop_state`, `test_audit`, plus the
+benchmarking / model-build-loop / publishing / packaging helpers). **The facade is
+gone — import moved modules from `discovery_engine.<m>` directly.** The back-compat
+shims that used to re-export the engine under the `viva_superpowers.<m>` name have
+been **deleted** (clean split; there is no longer a `test_discovery_engine_facade.py`
+object-identity assertion). So `from discovery_engine.card_grade import ...` — never
+`viva_superpowers.<engine-module>`. `tests/test_plugin_import_allowlist.py`
+(the allowlist) plus the import-linter config govern which modules the workbench may
+import from each package.
 
 Supporting the typed contract: `lib/models.py` holds pydantic models for the JSON
 payloads (many still `extra="allow"` passthroughs — tightening them is tracked in
@@ -164,9 +195,18 @@ behavior, consider both the live and snapshot data sources.
 - **JSON serialization**: the server's `_json_default` handles numpy/dataclasses;
   `publish.py` writes with `allow_nan=False` on purpose (browser `JSON.parse`
   rejects `NaN`/`Infinity`) — sanitize non-finite floats before publishing.
-- **Tests** spawn a real server subprocess via the `dashboard_client` fixture
-  (`tests/conftest.py`) against a fixture workspace under `tests/_fixtures/`.
-  Fixture workspaces' own Python packages are auto-added to `sys.path`.
+- **Tests** have two client fixtures in `tests/conftest.py`. Prefer
+  **`inproc_client`** (in-process): it drives the app via Starlette's
+  `TestClient` with `get_workspace` overridden to the test's workspace — the app
+  imports once per worker (~1.4s) and each request is sub-100ms, ~65x cheaper per
+  call than booting a server. Use **`dashboard_client`** (spawns a real `uvicorn`
+  subprocess, ~6.75s boot) only when the test needs a real bound socket: SSE
+  streaming, concurrent-request timing, or asserting the real Host/Origin CSRF
+  guard with a forged `Origin` (the in-process client has no reachable
+  `base_url`). Both take a `workspace` and hit the same routes/middleware; env-
+  worker-backed endpoints (registry/composite walks) work under either, just not
+  faster in-process. Fixture workspaces live under `tests/_fixtures/` and their
+  own Python packages are auto-added to `sys.path`.
 - **Workspace package import**: at serve time the workspace root is prepended to
   `sys.path` so the workspace's own package (e.g. `pbg_<project>.core.build_core`)
   is importable for rendering composites.
@@ -175,8 +215,11 @@ behavior, consider both the live and snapshot data sources.
   commit to — keep the two mental models separate.
 
 ## Companion projects
-- **pbg-superpowers** — Claude Code plugin whose `/pbg-*` skills drive this
-  dashboard's HTTP API (AI-assisted authoring). A runtime dependency.
+- **viva-superpowers** (formerly pbg-superpowers) — Claude Code plugin whose
+  `/viva-*` skills drive this dashboard's HTTP API (AI-assisted authoring). A
+  runtime dependency.
+- **discovery-engine** — the investigation/study framework + discovery cycle
+  (`discovery_engine.*`), extracted from viva-superpowers. A runtime git dependency.
 - **viva-template** — the workspace scaffold this dashboard serves; ships the
   canonical `.pbg/schemas/` validators the dashboard reads at save time.
 - **bigraph-loom** — embedded state-tree (bigraph) explorer, served at

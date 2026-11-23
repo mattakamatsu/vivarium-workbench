@@ -63,10 +63,47 @@ def test_render_study_detail_html_preserves_explicit_kind(monkeypatch, tmp_path)
 
 
 # ---------------------------------------------------------------------------
+# Overview edit-affordance consistency — every authored Overview text block is
+# inline-editable (carries data-edit-field) EVEN WHEN the underlying field is
+# empty, so the ✎ pencil appears uniformly. Previously Claim / Model / Result
+# gated the attribute behind `{% if study.claim %}` etc., so a study with no
+# `claim:` showed feedback (💬, block-level) but no edit — the inconsistency the
+# Background block never had.
+# ---------------------------------------------------------------------------
+
+def test_overview_text_blocks_are_editable_even_when_fields_empty(tmp_path, inproc_client):
+    ws = tmp_path / "ws"
+    sd = ws / "studies" / "edit-affordance-study"
+    sd.mkdir(parents=True)
+    (ws / "workspace.yaml").write_text("name: ws\n")
+    # Only a top-level question — NO claim, objective, or result.
+    (sd / "study.yaml").write_text(yaml.safe_dump({
+        "schema_version": 3,
+        "name": "edit-affordance-study",
+        "baseline": [{"name": "core", "composite": "pkg.composites.core"}],
+        "variants": [],
+        "question": "Does island area set equilibrium richness?",
+        "status": "in_progress",
+    }))
+
+    html = inproc_client(ws).get("/studies/edit-affordance-study").text
+
+    # Claim block — editable even though `claim:` is absent (edits the claim field).
+    assert 'data-edit-field="claim"' in html
+    # Model & approach — editable even though `objective:` is absent.
+    assert 'data-edit-field="objective"' in html
+    # Result — editable even though `result:` is absent.
+    assert 'data-edit-field="result"' in html
+    # Header Q headline — the question text span is editable (glyph preserved).
+    assert 'class="study-question-headline-text"' in html
+    assert html.count('data-edit-field="question"') >= 2  # header Q + Background
+
+
+# ---------------------------------------------------------------------------
 # Task 4: header restructure (7 elements -> 3) — real served-HTML assertions.
 # ---------------------------------------------------------------------------
 
-def test_header_has_kind_tag_and_question_and_no_spine(tmp_path, dashboard_client):
+def test_header_has_kind_tag_and_question_and_no_spine(tmp_path, inproc_client):
     """End-to-end: GET /studies/<slug> must emit the kind tag + promoted
     question headline, and must NOT emit the retired #spine-summary table.
 
@@ -89,7 +126,7 @@ def test_header_has_kind_tag_and_question_and_no_spine(tmp_path, dashboard_clien
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/kind-question-study")
     assert resp.status_code == 200
     html = resp.text
@@ -105,7 +142,7 @@ def test_header_has_kind_tag_and_question_and_no_spine(tmp_path, dashboard_clien
 # Task 5: readiness -> inline link; #spine-summary populator removed.
 # ---------------------------------------------------------------------------
 
-def test_readiness_is_inline_not_banner(tmp_path, dashboard_client):
+def test_readiness_is_inline_not_banner(tmp_path, inproc_client):
     """The header gate pill + readiness dropdown are gone; the status row now
     carries the two-axis Progress × Verdict markers (#study-axis-markers, filled
     client-side). Readiness moved into the Audit tab. Assert the server-side
@@ -125,7 +162,7 @@ def test_readiness_is_inline_not_banner(tmp_path, dashboard_client):
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/readiness-inline-study")
     assert resp.status_code == 200
     html = resp.text
@@ -144,7 +181,7 @@ def test_readiness_is_inline_not_banner(tmp_path, dashboard_client):
 # drop the counts strip.
 # ---------------------------------------------------------------------------
 
-def test_overview_no_biology_lean(tmp_path, dashboard_client):
+def test_overview_no_biology_lean(tmp_path, inproc_client):
     """The standalone biology block (heading + derived-from-findings
     restatement) and the counts strip must both be gone."""
     ws = tmp_path / "ws"
@@ -162,7 +199,7 @@ def test_overview_no_biology_lean(tmp_path, dashboard_client):
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/no-biology-study")
     assert resp.status_code == 200
     html = resp.text
@@ -172,7 +209,7 @@ def test_overview_no_biology_lean(tmp_path, dashboard_client):
     assert "study-counts-strip" not in html
 
 
-def test_overview_biological_summary_folds_into_qa_card(tmp_path, dashboard_client):
+def test_overview_biological_summary_folds_into_qa_card(tmp_path, inproc_client):
     """An authored `biological_summary` renders as a fourth card inside the
     Question & Approach section (same `purpose-callout` class family as the
     Question/Hypothesis/Mechanism cards), not as a standalone "Biology"
@@ -196,7 +233,7 @@ def test_overview_biological_summary_folds_into_qa_card(tmp_path, dashboard_clie
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/qa-summary-study")
     assert resp.status_code == 200
     html = resp.text
@@ -216,7 +253,7 @@ def test_overview_biological_summary_folds_into_qa_card(tmp_path, dashboard_clie
     assert html.index(">Claim</h2>") < summary_idx < html.index(">Model &amp; approach</h2>")
 
 
-def test_overview_biological_summary_renders_for_legacy_schema_too(tmp_path, dashboard_client):
+def test_overview_biological_summary_renders_for_legacy_schema_too(tmp_path, inproc_client):
     """Fix round 1: a legacy-schema study (no `purpose` block, so the
     `{% else %}` branch renders) with an authored `biological_summary` must
     still get the Summary card — it must not silently drop the text just
@@ -236,7 +273,7 @@ def test_overview_biological_summary_renders_for_legacy_schema_too(tmp_path, das
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/legacy-summary-study")
     assert resp.status_code == 200
     html = resp.text
@@ -261,7 +298,7 @@ def test_overview_biological_summary_renders_for_legacy_schema_too(tmp_path, das
 # round 1 of this task missed.
 # ---------------------------------------------------------------------------
 
-def test_decide_empirical_rename_and_no_prose(tmp_path, dashboard_client):
+def test_decide_empirical_rename_and_no_prose(tmp_path, inproc_client):
     ws = tmp_path / "ws"
     sd = ws / "studies" / "decide-empirical-study"
     sd.mkdir(parents=True)
@@ -285,7 +322,7 @@ def test_decide_empirical_rename_and_no_prose(tmp_path, dashboard_client):
         },
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/decide-empirical-study")
     assert resp.status_code == 200
     html = resp.text
@@ -314,7 +351,7 @@ def test_decide_empirical_rename_and_no_prose(tmp_path, dashboard_client):
 # HTML — assert only the mount + absence of the removed controls).
 # ---------------------------------------------------------------------------
 
-def test_simulations_is_readonly_table(tmp_path, dashboard_client):
+def test_simulations_is_readonly_table(tmp_path, inproc_client):
     ws = tmp_path / "ws"
     sd = ws / "studies" / "sims-readonly-study"
     sd.mkdir(parents=True)
@@ -338,7 +375,7 @@ def test_simulations_is_readonly_table(tmp_path, dashboard_client):
         }],
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/sims-readonly-study")
     assert resp.status_code == 200
     html = resp.text
@@ -350,7 +387,7 @@ def test_simulations_is_readonly_table(tmp_path, dashboard_client):
     assert 'id="study-sim-table"' in html
 
 
-def test_visualizations_stripped_to_gallery(tmp_path, dashboard_client):
+def test_visualizations_stripped_to_gallery(tmp_path, inproc_client):
     """6-tab layout: the Visualizations tab holds the figure gallery as a
     "Figures" section. It stays one gallery with no explanatory prose and no
     per-mount section chrome, just the three mounts (native gallery, embedded-viz
@@ -370,7 +407,7 @@ def test_visualizations_stripped_to_gallery(tmp_path, dashboard_client):
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/viz-gallery-study")
     assert resp.status_code == 200
     html = resp.text
@@ -395,7 +432,7 @@ def test_visualizations_stripped_to_gallery(tmp_path, dashboard_client):
     assert 'No baseline figures yet' not in html
 
 
-def test_visualizations_empty_state_unions_all_three_sources(tmp_path, dashboard_client):
+def test_visualizations_empty_state_unions_all_three_sources(tmp_path, inproc_client):
     """Fable A #3: the "No figures yet." empty state must not be baked into
     the served HTML as visible text next to real figures. It lives in a
     single shared #figures-empty-message element, hidden by default, that JS
@@ -421,7 +458,7 @@ def test_visualizations_empty_state_unions_all_three_sources(tmp_path, dashboard
         ],
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/viz-gallery-study-embeds")
     assert resp.status_code == 200
     html = resp.text
@@ -440,7 +477,7 @@ def test_visualizations_empty_state_unions_all_three_sources(tmp_path, dashboard
     assert 'style="display:none"' in html[tag_start:tag_end]
 
 
-def test_visualizations_gallery_one_figure_card_no_source_chrome(tmp_path, dashboard_client):
+def test_visualizations_gallery_one_figure_card_no_source_chrome(tmp_path, inproc_client):
     """Task V2 (Fable §4.5): the three figure sources collapse into ONE
     flowing gallery of a single `.figure-card` style — the `<h2>Figures</h2>`
     and the old `.embed-viz-card` header-bar chrome are gone, and every card
@@ -465,7 +502,7 @@ def test_visualizations_gallery_one_figure_card_no_source_chrome(tmp_path, dashb
         ],
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/viz-gallery-study-v2")
     assert resp.status_code == 200
     html = resp.text
@@ -493,7 +530,7 @@ def test_visualizations_gallery_one_figure_card_no_source_chrome(tmp_path, dashb
     assert 'class="figure-run-link"' not in html
 
 
-def test_visualizations_embed_with_run_id_renders_run_link(tmp_path, dashboard_client):
+def test_visualizations_embed_with_run_id_renders_run_link(tmp_path, inproc_client):
     """Task V3: an embed sourced from studies/<name>/viz/*.html (auto-rendered
     by render_visualizations against runs.db) carries a genuine run_id, and
     the server-rendered card must render the `from run … ↗` link — reading
@@ -534,7 +571,7 @@ def test_visualizations_embed_with_run_id_renders_run_link(tmp_path, dashboard_c
     viz_dir.mkdir()
     (viz_dir / "trace.html").write_text("<html>hi</html>")
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/viz-gallery-study-run-embed")
     assert resp.status_code == 200
     html = resp.text
@@ -543,7 +580,7 @@ def test_visualizations_embed_with_run_id_renders_run_link(tmp_path, dashboard_c
     assert "from run run-embed-1" in html
 
 
-def test_visualizations_stale_embed_omits_run_link(tmp_path, dashboard_client):
+def test_visualizations_stale_embed_omits_run_link(tmp_path, inproc_client):
     """V3 review fix (round 1): a STALE studies/<name>/viz/*.html — one that
     predates the latest of two recorded runs — must NOT be attributed to
     that latest run. The card renders (with its "may predate" warning) but
@@ -594,7 +631,7 @@ def test_visualizations_stale_embed_omits_run_link(tmp_path, dashboard_client):
     leftover.write_text("<html>hi</html>")
     os.utime(leftover, (20.0, 20.0))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/viz-gallery-study-stale-embed")
     assert resp.status_code == 200
     html = resp.text
@@ -605,7 +642,7 @@ def test_visualizations_stale_embed_omits_run_link(tmp_path, dashboard_client):
     assert "from run run-old" not in html
 
 
-def test_visualizations_empty_study_shows_empty_state_element(tmp_path, dashboard_client):
+def test_visualizations_empty_study_shows_empty_state_element(tmp_path, inproc_client):
     """Regression guard (Fable A #3 union logic, unaffected by Task V2): a
     study with no embed_visualizations still server-renders the shared,
     hidden `#figures-empty-message` line (JS reveals it once the async
@@ -624,7 +661,7 @@ def test_visualizations_empty_study_shows_empty_state_element(tmp_path, dashboar
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/viz-gallery-study-empty")
     assert resp.status_code == 200
     html = resp.text
@@ -644,7 +681,7 @@ def test_visualizations_empty_study_shows_empty_state_element(tmp_path, dashboar
 # gate/audit summary strip. No separate "Report Cards" tab/pillar remains.
 # ---------------------------------------------------------------------------
 
-def test_tests_merged_single_concept(tmp_path, dashboard_client):
+def test_tests_merged_single_concept(tmp_path, inproc_client):
     ws = tmp_path / "ws"
     sd = ws / "studies" / "tests-merged-study"
     sd.mkdir(parents=True)
@@ -666,7 +703,7 @@ def test_tests_merged_single_concept(tmp_path, dashboard_client):
     (sd / "viz").mkdir(parents=True)
     (sd / "viz" / "comparison_plotly.html").write_text("<div>plotly</div>", encoding="utf-8")
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/tests-merged-study")
     assert resp.status_code == 200
     html = resp.text
@@ -704,7 +741,7 @@ def test_tests_merged_single_concept(tmp_path, dashboard_client):
 # a second per-gate list — that detail lives ONCE, in #tests-list.
 # ---------------------------------------------------------------------------
 
-def test_tests_gate_summary_not_duplicated_by_behavioral_list(tmp_path, dashboard_client):
+def test_tests_gate_summary_not_duplicated_by_behavioral_list(tmp_path, inproc_client):
     import re
     from pathlib import Path
     import vivarium_workbench
@@ -729,7 +766,7 @@ def test_tests_gate_summary_not_duplicated_by_behavioral_list(tmp_path, dashboar
         ],
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/gate-dedup-study")
     assert resp.status_code == 200
     html = resp.text
@@ -777,7 +814,7 @@ def test_tests_gate_summary_not_duplicated_by_behavioral_list(tmp_path, dashboar
 # simulate.py for the current home of these assertions.
 # ---------------------------------------------------------------------------
 
-def test_exports_tab_and_panel_removed(tmp_path, dashboard_client):
+def test_exports_tab_and_panel_removed(tmp_path, inproc_client):
     ws = tmp_path / "ws"
     sd = ws / "studies" / "exports-study"
     sd.mkdir(parents=True)
@@ -792,7 +829,7 @@ def test_exports_tab_and_panel_removed(tmp_path, dashboard_client):
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/exports-study")
     assert resp.status_code == 200
     html = resp.text
@@ -816,7 +853,7 @@ def test_exports_tab_and_panel_removed(tmp_path, dashboard_client):
 # raw Python dict or JSON blob in the default view).
 # ---------------------------------------------------------------------------
 
-def test_modified_processes_renders_fields_not_dict_repr(tmp_path, dashboard_client):
+def test_modified_processes_renders_fields_not_dict_repr(tmp_path, inproc_client):
     ws = tmp_path / "ws"
     sd = ws / "studies" / "modified-processes-study"
     sd.mkdir(parents=True)
@@ -843,7 +880,7 @@ def test_modified_processes_renders_fields_not_dict_repr(tmp_path, dashboard_cli
         },
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/modified-processes-study")
     assert resp.status_code == 200
     html = resp.text
@@ -874,7 +911,7 @@ def test_modified_processes_renders_fields_not_dict_repr(tmp_path, dashboard_cli
 # Findings / Question&approach / Conclusion must keep rendering.
 # ---------------------------------------------------------------------------
 
-def test_overview_deleted_blocks_absent_core_content_kept(tmp_path, dashboard_client):
+def test_overview_deleted_blocks_absent_core_content_kept(tmp_path, inproc_client):
     ws = tmp_path / "ws"
     sd = ws / "studies" / "overview-declutter-study"
     sd.mkdir(parents=True)
@@ -897,7 +934,7 @@ def test_overview_deleted_blocks_absent_core_content_kept(tmp_path, dashboard_cl
         "report": {"conclusion": "The model reproduces the expected behavior."},
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/overview-declutter-study")
     assert resp.status_code == 200
     html = resp.text
@@ -930,7 +967,7 @@ def test_overview_deleted_blocks_absent_core_content_kept(tmp_path, dashboard_cl
 # `.study-pillar` buttons drive tab switching directly.
 # ---------------------------------------------------------------------------
 
-def test_pillars_drive_tabs_directly_no_subnav(tmp_path, dashboard_client):
+def test_pillars_drive_tabs_directly_no_subnav(tmp_path, inproc_client):
     """Real served-HTML assertion (not just static grep): the second tab
     row (#study-subnav) must be entirely absent, all 11 `.study-pillar`
     buttons must be present and wired to call `_setStudyTab(<kind>)`
@@ -954,7 +991,7 @@ def test_pillars_drive_tabs_directly_no_subnav(tmp_path, dashboard_client):
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/pillars-direct-study")
     assert resp.status_code == 200
     html = resp.text
@@ -995,7 +1032,7 @@ def test_pillars_drive_tabs_directly_no_subnav(tmp_path, dashboard_client):
 # §9.2 (five acts), §9.3 (revised tab bar + act rail).
 # ---------------------------------------------------------------------------
 
-def test_act_rail_renders_above_tab_nav(tmp_path, dashboard_client):
+def test_act_rail_renders_above_tab_nav(tmp_path, inproc_client):
     """5-tab study layout (mockup refinement): the per-act group-label headers
     (THE STUDY / DESIGN / EVIDENCE / ASSURANCE / DECISION) and their gate dots
     were removed — with only five tabs they were clutter. The nav is now ONE
@@ -1015,7 +1052,7 @@ def test_act_rail_renders_above_tab_nav(tmp_path, dashboard_client):
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/act-rail-study")
     assert resp.status_code == 200
     html = resp.text
@@ -1040,7 +1077,7 @@ def test_act_rail_renders_above_tab_nav(tmp_path, dashboard_client):
     assert nav.count('class="pillar-label"') == 6
 
 
-def test_act_clusters_group_label_with_own_tabs(tmp_path, dashboard_client):
+def test_act_clusters_group_label_with_own_tabs(tmp_path, inproc_client):
     """5-tab study layout (mockup refinement): the `.act-cluster` grouping was
     dropped — each pillar is a direct child of the single `study-tabs-row` nav
     and pairs its own inline-SVG icon with its own label. This asserts the
@@ -1066,7 +1103,7 @@ def test_act_clusters_group_label_with_own_tabs(tmp_path, dashboard_client):
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/pillar-nav-study")
     assert resp.status_code == 200
     html = resp.text
@@ -1100,7 +1137,7 @@ def test_act_clusters_group_label_with_own_tabs(tmp_path, dashboard_client):
     assert 'data-kind="data"' not in nav
 
 
-def test_readouts_repositioned_to_slot_three(tmp_path, dashboard_client):
+def test_readouts_repositioned_to_slot_three(tmp_path, inproc_client):
     """5-tab study layout (Phase 1): the pillar row is exactly Overview, Model,
     Simulations, Audit, Decide — in that order. Readouts is no longer its own
     pillar (it folds into Model); panel switching is unaffected
@@ -1119,7 +1156,7 @@ def test_readouts_repositioned_to_slot_three(tmp_path, dashboard_client):
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/readouts-order-study")
     assert resp.status_code == 200
     html = resp.text
@@ -1136,7 +1173,7 @@ def test_readouts_repositioned_to_slot_three(tmp_path, dashboard_client):
     assert 'data-kind="data"' not in html
 
 
-def test_readouts_panel_renders_three_contract_blocks(tmp_path, dashboard_client):
+def test_readouts_panel_renders_three_contract_blocks(tmp_path, inproc_client):
     """5-tab study layout (Phase 1): the Readouts contract (emitter summary +
     emitted-paths table) is re-homed into the Model (compose) panel under a
     "Readouts" sub-section, with its element ids preserved. The old "Outputs &
@@ -1155,7 +1192,7 @@ def test_readouts_panel_renders_three_contract_blocks(tmp_path, dashboard_client
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/readouts-blocks-study")
     assert resp.status_code == 200
     html = resp.text
@@ -1236,7 +1273,7 @@ def test_status_ladder_shows_authored_axis_state(tmp_path):
 
 def test_status_ladder_shows_computed_vs_authored_indicator(tmp_path):
     """Where a computed value exists for a gate (Execution, sourced from
-    viva_superpowers.study_status.derive_status, attached to the spec as
+    discovery_engine.study.status.derive_status, attached to the spec as
     `derived_status` by load_study_detail_spec) the ladder carries a computed
     value for that gate."""
     ws = tmp_path / "ws"
@@ -1377,8 +1414,8 @@ def test_visualization_gap_unreadable_study_no_downgrade_no_500(monkeypatch):
     (which is what a live request would turn into a 500) -- matching V4's
     tolerance for an unreadable study.
 
-    Exercised directly against `build_gate_ladder` (no `dashboard_client`):
-    `dashboard_client` spawns a real server SUBPROCESS (see conftest.py), so
+    Exercised directly against `build_gate_ladder` (no `inproc_client`):
+    `inproc_client` spawns a real server SUBPROCESS (see conftest.py), so
     an in-process monkeypatch of `study_visualization_status` would silently
     have no effect there -- this is the only way to actually force the
     exception path."""
@@ -1507,7 +1544,7 @@ def _write_g4_investigation_and_study(ws, inv_slug, study_slug, criteria, verdic
     }))
 
 
-def test_acceptance_criteria_band_renders_with_spine_acceptance(tmp_path, dashboard_client):
+def test_acceptance_criteria_band_renders_with_spine_acceptance(tmp_path, inproc_client):
     """A study with spine_acceptance criteria (via its owning investigation's
     persisted computed_acceptance) renders the Acceptance-criteria band at
     the top of the Tests tab: criterion behavior, an outcome from the G3
@@ -1519,7 +1556,7 @@ def test_acceptance_criteria_band_renders_with_spine_acceptance(tmp_path, dashbo
         verdict_status="failing",
     )
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/g4-study")
     assert resp.status_code == 200
     html = resp.text
@@ -1537,7 +1574,7 @@ def test_acceptance_criteria_band_renders_with_spine_acceptance(tmp_path, dashbo
 
     # Criterion behavior name + outcome, mapped through the SAME G3 four-value
     # vocabulary ("failing" -> "not met", sourced from
-    # viva_superpowers.investigation_status's criterion-result tokens).
+    # discovery_engine.investigation.status's criterion-result tokens).
     band = tests_panel[band_i:gate_i]
     assert "oric_timing" in band
     assert "not met" in band
@@ -1549,7 +1586,7 @@ def test_acceptance_criteria_band_renders_with_spine_acceptance(tmp_path, dashbo
     assert 'id="bt-oric_timing"' in tests_panel
 
 
-def test_acceptance_criteria_band_absent_without_spine_acceptance(tmp_path, dashboard_client):
+def test_acceptance_criteria_band_absent_without_spine_acceptance(tmp_path, inproc_client):
     """A study with no owning investigation (so no spine_acceptance) renders
     NO acceptance-criteria band at all — absent, not an empty box (§2 R2:
     absent != empty; never fabricate criteria)."""
@@ -1567,7 +1604,7 @@ def test_acceptance_criteria_band_absent_without_spine_acceptance(tmp_path, dash
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/g4-lonely-study")
     assert resp.status_code == 200
     html = resp.text
@@ -1586,7 +1623,7 @@ def test_acceptance_criteria_band_absent_without_spine_acceptance(tmp_path, dash
 # MOVED from the Tests panel to the new Assurance › Audit panel.
 # ---------------------------------------------------------------------------
 
-def test_quality_check_group_mount_renders_in_audit_panel(tmp_path, dashboard_client):
+def test_quality_check_group_mount_renders_in_audit_panel(tmp_path, inproc_client):
     """The #check-group-quality mount lives in the Audit panel (not Tests),
     so client-side JS has somewhere to fill in the rigor scorecard --
     present regardless of whether rigor can compute."""
@@ -1604,7 +1641,7 @@ def test_quality_check_group_mount_renders_in_audit_panel(tmp_path, dashboard_cl
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/g5-study")
     assert resp.status_code == 200
     html = resp.text
@@ -1621,7 +1658,7 @@ def test_quality_check_group_mount_renders_in_audit_panel(tmp_path, dashboard_cl
     assert 'data-check-group="quality"' in audit_panel
 
 
-def test_reproducibility_check_group_mount_renders_in_audit_panel(tmp_path, dashboard_client):
+def test_reproducibility_check_group_mount_renders_in_audit_panel(tmp_path, inproc_client):
     """The #check-group-reproducibility mount (Fable G6) lives in the Audit
     panel, alongside #check-group-quality (G5) and the sufficiency group --
     present regardless of whether study_audit can compute."""
@@ -1639,7 +1676,7 @@ def test_reproducibility_check_group_mount_renders_in_audit_panel(tmp_path, dash
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/g6-study")
     assert resp.status_code == 200
     html = resp.text
@@ -1707,7 +1744,7 @@ def test_panel_audit_folds_tests_and_build_removed_from_model(tmp_path):
 # longer duplicates it (#decide-readiness mount removed).
 # ---------------------------------------------------------------------------
 
-def test_readiness_gaps_at_top_of_audit_and_absent_from_decide(tmp_path, dashboard_client):
+def test_readiness_gaps_at_top_of_audit_and_absent_from_decide(tmp_path, inproc_client):
     ws = tmp_path / "ws"
     sd = ws / "studies" / "readiness-placement-study"
     sd.mkdir(parents=True)
@@ -1722,7 +1759,7 @@ def test_readiness_gaps_at_top_of_audit_and_absent_from_decide(tmp_path, dashboa
         "status": "in_progress",
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/readiness-placement-study")
     assert resp.status_code == 200
     html = resp.text
@@ -1749,7 +1786,7 @@ def test_readiness_gaps_at_top_of_audit_and_absent_from_decide(tmp_path, dashboa
 # out to Audit. A multi-card fixture proves none are dropped.
 # ---------------------------------------------------------------------------
 
-def test_tests_panel_renders_every_report_card_from_multi_card_fixture(tmp_path, dashboard_client):
+def test_tests_panel_renders_every_report_card_from_multi_card_fixture(tmp_path, inproc_client):
     import json
 
     ws = tmp_path / "ws"
@@ -1786,7 +1823,7 @@ def test_tests_panel_renders_every_report_card_from_multi_card_fixture(tmp_path,
             ]}},
         }), encoding="utf-8")
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/studies/multi-card-study")
     assert resp.status_code == 200
     html = resp.text
@@ -1935,13 +1972,14 @@ def test_compose_panel_keeps_notebook_and_explore_actions(tmp_path):
     assert 'id="model-composite-cards"' in compose
     assert 'data-study="model-cards-study"' in compose
 
-    # Existing actions are UNCHANGED (Task 6 keeps them, doesn't fork them):
-    # the notebook download button and, per baseline entry, the "explore &
-    # run" loom action.
-    assert '_vivStudyNotebookFromCard' in compose
-    assert '↓ notebook' in compose
+    # The per-baseline "explore & run" loom action is still present.
     assert "_openCompositeLoom('pkg.composites.core')" in compose
     assert '🧬 explore &amp; run ↗' in compose
+    # The notebook download moved OUT of the Model panel into the study header's
+    # Shortcuts menu (it was redundant here), so it is no longer in the compose
+    # panel.
+    assert '_vivStudyNotebookFromCard' not in compose
+    assert '↓ notebook' not in compose
 
     # The per-entry block still carries the same data-model-composite /
     # data-model-overrides attributes _loadModelConfig already used —
@@ -1949,7 +1987,10 @@ def test_compose_panel_keeps_notebook_and_explore_actions(tmp_path):
     assert 'data-model-composite="pkg.composites.core"' in compose
 
 
-def test_compose_panel_variant_rows_carry_model_composite_attrs(tmp_path):
+def test_compose_panel_omits_duplicated_variants(tmp_path):
+    """Composition shows the model only. The baseline composite renders, but
+    variants are NOT duplicated into the Composition panel — they live in the
+    dedicated Variants sub-tab."""
     from vivarium_workbench.lib.study_page import render_study_detail_html
 
     spec = {
@@ -1967,10 +2008,76 @@ def test_compose_panel_variant_rows_carry_model_composite_attrs(tmp_path):
     html = render_study_detail_html(tmp_path, "variant-cards-study", spec)
     compose = html[html.index('id="panel-compose"'):html.index('id="panel-simulate"')]
 
-    # The "hot" variant declares its own base_composite -> carries the
-    # attribute so _loadModelCards() picks it up alongside the baseline.
+    # The baseline composite still renders in Composition (the model this study runs).
     assert 'data-model-composite="pkg.composites.core"' in compose
-    assert 'data-model-overrides=\'{&#34;temp&#34;: 42}\'' in compose or '"temp": 42' in compose
-    # The "inherits" variant declares no composite of its own -> an empty
-    # attribute the JS skips (never a stray undefined-id fetch).
-    assert 'data-model-composite=""' in compose
+    # Variants are no longer duplicated into Composition — the variant-specific
+    # override does not appear in the Composition panel.
+    assert '&#34;temp&#34;: 42' not in compose and '"temp": 42' not in compose
+
+
+def test_study_header_is_compact():
+    """The study title is shrunk and the question line condensed (more room for
+    the tab content)."""
+    from pathlib import Path as _P
+    root = _P(__file__).resolve().parents[1]
+    css = (root / "vivarium_workbench/static/style.css").read_text(encoding="utf-8")
+    assert "font-size: 1.22em;" in css          # study title shrunk from 1.6em
+    tpl = (root / "vivarium_workbench/templates/study-detail.html").read_text(encoding="utf-8")
+    assert "font-size:0.92em" in tpl            # question line condensed
+
+
+def test_question_headline_hidden_when_it_duplicates_the_title(tmp_path, inproc_client):
+    """An auto-titled study (title == question) hides the Q line (pure repetition);
+    a study whose question differs keeps it."""
+    import yaml as _y
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True)
+    (ws / "workspace.yaml").write_text("name: ws\n")
+    q = "Do the same conditions permit enclosure?"
+    base = {"schema_version": 3, "baseline": [{"name": "core", "composite": "pkg.composites.core"}],
+            "variants": [], "status": "in_progress"}
+    dup = ws / "studies" / "dup-study"; dup.mkdir(parents=True)
+    (dup / "study.yaml").write_text(_y.safe_dump({**base, "name": "dup-study", "title": q, "question": q}))
+    diff = ws / "studies" / "diff-study"; diff.mkdir(parents=True)
+    (diff / "study.yaml").write_text(_y.safe_dump({**base, "name": "diff-study", "title": "A short title", "question": q}))
+    c = inproc_client(ws)
+    assert 'id="study-question-headline"' not in c.get("/studies/dup-study").text
+    assert 'id="study-question-headline"' in c.get("/studies/diff-study").text
+
+
+def test_study_export_menu_open_and_download_per_artifact(tmp_path, inproc_client):
+    """The study Export menu mirrors the investigation one: report / notebook /
+    figures each offer open-in-browser AND download."""
+    import yaml as _y
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True)
+    (ws / "workspace.yaml").write_text("name: ws\n")
+    sd = ws / "studies" / "exp-study"; sd.mkdir(parents=True)
+    (sd / "study.yaml").write_text(_y.safe_dump({
+        "schema_version": 3, "name": "exp-study", "title": "T",
+        "baseline": [{"name": "core", "composite": "pkg.composites.core"}],
+        "variants": [], "question": "Does it?", "status": "in_progress"}))
+    html = inproc_client(ws).get("/studies/exp-study").text
+    for h in ("_vivStudyReportOpen", "_vivStudyReportDownload", "_vivStudyNotebookOpen", "_vivStudyFiguresOpen"):
+        assert h in html, f"missing study export handler {h}"
+    assert html.count("Open in browser") >= 3
+    assert "Download HTML" in html and "Download .ipynb" in html and "Download (zip)" in html
+
+
+def test_study_report_and_notebook_inline_routes(tmp_path, inproc_client):
+    """GET /api/study-report/<slug> serves inline (open) and attaches with
+    ?download=1; the study notebook honors ?download=0 for inline open."""
+    import yaml as _y
+    ws = tmp_path
+    (ws / "workspace.yaml").write_text("name: t\n")
+    sd = ws / "studies" / "rep-study"; sd.mkdir(parents=True)
+    (sd / "study.yaml").write_text(_y.safe_dump({"name": "rep-study", "title": "Rep", "purpose": {"question": "Q?"}}))
+    c = inproc_client(workspace=ws)
+    r = c.get("/api/study-report/rep-study")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    assert "attachment" not in r.headers.get("content-disposition", "")      # inline = open
+    r2 = c.get("/api/study-report/rep-study?download=1")
+    assert "attachment" in r2.headers.get("content-disposition", "")
+    assert c.get("/api/study-report/does-not-exist").status_code == 404
+    rn = c.get("/api/study/rep-study/notebook?download=0")
+    assert rn.status_code == 200 and "attachment" not in rn.headers.get("content-disposition", "")

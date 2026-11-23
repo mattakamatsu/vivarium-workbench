@@ -5,7 +5,7 @@ the per-study loader that resolves a study's spec, **merges the runs recorded in
 ``studies/<slug>/runs.db``** on top of any ``spec.runs`` persisted in
 study.yaml, **reconciles ``simulation_set``** with what actually ran, and
 **auto-discovers pre-rendered viz HTML**.  Several routes need exactly this
-merged spec — most importantly rigor (``viva_superpowers.rigor`` reads
+merged spec — most importantly rigor (``discovery_engine.reporting.rigor`` reads
 ``spec["runs"]`` for the replication + run-persistence dimensions), and
 ``GET /api/study/{slug}`` (Phase A, Batch 4).
 
@@ -47,6 +47,41 @@ from vivarium_workbench.lib import study_derivations as _study_derivations
 # a declared path/store_path authored as a whole expression instead of a bare
 # address (see that function's docstring).
 _OBSERVABLE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+# A per-process cache of parsed spec YAMLs (study.yaml / investigation.yaml), keyed by
+# (absolute path, mtime_ns). An investigation page loads each member study.yaml many times
+# across the status / figures / acceptance / payload builders — without this, a 14-study
+# detail re-parsed study.yaml ~110×. An edit bumps the mtime and re-parses automatically; a
+# DEEP COPY is returned so callers can mutate freely without corrupting the cache.
+_SPEC_YAML_CACHE: "dict[str, tuple[int, dict]]" = {}
+
+
+def read_spec_yaml_cached(path) -> dict:
+    """Parse a spec YAML, cached by (path, mtime_ns); returns a deep copy, ``{}`` on error.
+
+    Use for repeatedly-read, infrequently-written workspace spec files (study.yaml,
+    investigation.yaml). NOT for runs.db or anything with a WAL mtime race — this keys on the
+    file mtime, which is reliable for plain YAML written via atomic rename but not for a
+    live-appended sqlite db."""
+    import copy as _copy
+    try:
+        p = Path(path)
+        mtime = p.stat().st_mtime_ns
+    except OSError:
+        return {}
+    key = str(p)
+    ent = _SPEC_YAML_CACHE.get(key)
+    if ent is None or ent[0] != mtime:
+        try:
+            parsed = yaml.safe_load(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 — a malformed spec never breaks a read path
+            parsed = {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+        ent = (mtime, parsed)
+        _SPEC_YAML_CACHE[key] = ent
+    return _copy.deepcopy(ent[1])
 
 # Slug pattern shared by server.py and api/app.py (neither imports the other).
 # Study/investigation names are generated with underscores (e.g. derived from
@@ -385,14 +420,15 @@ def _study_yaml_run_rows(ws_root: Path, name: str) -> list[dict]:
     than a per-step ``runs.db``. Uses a light direct YAML read to avoid recursing
     through :func:`load_study_detail_spec`.  Mirrors ``server._study_yaml_run_rows``.
     """
-    try:
-        path = study_spec_path(ws_root, name)
-        if not path or not Path(path).is_file():
-            return []
-        spec = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001 — never let a malformed spec break the view
+    path = study_spec_path(ws_root, name)
+    if not path or not Path(path).is_file():
         return []
-    if not isinstance(spec, dict):
+    # Route through the per-request mtime cache: _study_has_active_run / _study_display_status
+    # call this for EVERY study on the investigations list (and detail), re-parsing study.yaml
+    # ~2×/study uncached — the dominant cost of /api/investigations. read_spec_yaml_cached
+    # returns {} on a missing/malformed spec, matching the old except-> [] behavior below.
+    spec = read_spec_yaml_cached(path)
+    if not isinstance(spec, dict) or not spec:
         return []
     rows: list[dict] = []
     for r in spec.get("runs", []) or []:
@@ -440,7 +476,7 @@ def read_runs_db_for_study(ws_root: Path, name: str) -> list[dict]:
     conn = sqlite3.connect(str(runs_db)) if runs_db.is_file() else None
     if conn is not None:
         conn.row_factory = sqlite3.Row
-    # Every record read from this database is persisted in it, and says so: the rigor scorecard (viva_superpowers.rigor,
+    # Every record read from this database is persisted in it, and says so: the rigor scorecard (discovery_engine.reporting.rigor,
     # run persistence) accepts a run only if its record carries an emitter or a run-db reference such as ``db_path``.
     db_path = os.path.relpath(runs_db, ws_root).replace(os.sep, "/") if conn is not None else None
     try:
@@ -462,6 +498,8 @@ def read_runs_db_for_study(ws_root: Path, name: str) -> list[dict]:
             ):
                 try:
                     params = _json.loads(r["params_json"] or "{}")
+                    if isinstance(params, dict):
+                        params.pop("remote", None)  # where the run went (internal URLs): never shown or published
                 except Exception:
                     params = {}
                 rows_by_id[r["run_id"]] = {
@@ -528,7 +566,8 @@ def read_runs_db_for_study(ws_root: Path, name: str) -> list[dict]:
         for _rid, _rec in fold_runs_jsonl(ws_root).items():
             if _rec.get("study_slug") != name or _rid in rows_by_id:
                 continue
-            _params = _rec.get("params") if isinstance(_rec.get("params"), dict) else {}
+            _params = dict(_rec.get("params")) if isinstance(_rec.get("params"), dict) else {}
+            _params.pop("remote", None)  # where the run went (internal URLs): never shown or published
             rows_by_id[_rid] = {
                 "run_id":        _rid,
                 "spec_id":       _rec.get("spec_id") or name,
@@ -935,9 +974,19 @@ def load_study_detail_spec(ws_root: Path, name: str) -> Optional[dict]:
         # flag any stored axis (or legacy planning headline) that contradicts
         # execution state. Stops the "planning status after execution" drift.
         try:
-            from viva_superpowers import study_status as _ss
+            from discovery_engine.study import status as _ss
             runs = spec.get("runs") or []
             spec["derived_status"] = _ss.derive_status(spec, runs)
+            # Single source of truth for the progress pill: the detail spec MUST carry the
+            # same run-aware execution_status the investigation-graph node computes (via
+            # study_ontology.derive_execution_status), or the two views diverge — the graph
+            # shows "Completed" (run-aware) while the detail page's client falls through to
+            # the "planned" default because execution_status was absent. Deriving it here
+            # makes divergence structurally impossible; it still honours an authored value.
+            from vivarium_workbench.lib.study_ontology import (
+                derive_execution_status as _derive_exec,
+            )
+            spec["execution_status"] = _derive_exec(spec, runs=runs)
             diss = _ss.status_disagreements(spec, runs)
             if diss:
                 spec["status_disagreements"] = diss
@@ -961,7 +1010,7 @@ def load_study_detail_spec(ws_root: Path, name: str) -> Optional[dict]:
             if isinstance(persisted_ge, dict) and persisted_ge.get("result"):
                 cgv = dict(persisted_ge)
             else:
-                from viva_superpowers.study_verdict import roll_up_verdict
+                from discovery_engine.study.verdict import roll_up_verdict
                 cgv = roll_up_verdict(spec)
             # Attach the per-test counts the verdict was derived from so the SPA
             # can show "4 passed · 1 skipped" beside the badge (workbench#758) —
@@ -970,10 +1019,21 @@ def load_study_detail_spec(ws_root: Path, name: str) -> Optional[dict]:
             # predate it, so backfill render-time (never persisted → no churn).
             if isinstance(cgv, dict) and "counts" not in cgv:
                 try:
-                    from viva_superpowers.study_status import count_test_outcomes
+                    from discovery_engine.study.status import count_test_outcomes
                     cgv["counts"] = count_test_outcomes(spec, spec.get("runs"))
                 except Exception:  # noqa: BLE001
                     pass
+            # #1476: a study whose acceptance surface is its pytest suite has no
+            # graded behavior-test verdict; fold its last_test_run pass/fail into
+            # the badge so a green suite isn't stuck blocked / diverging. A real
+            # behavior-test verdict always wins (see fold_pytest_into_verdict).
+            try:
+                from vivarium_workbench.lib.run_aware_investigation import (
+                    fold_pytest_into_verdict,
+                )
+                cgv = fold_pytest_into_verdict(spec, cgv)
+            except Exception:  # noqa: BLE001
+                pass
             spec["computed_gate_verdict"] = cgv
         except Exception:  # noqa: BLE001
             pass
@@ -981,7 +1041,7 @@ def load_study_detail_spec(ws_root: Path, name: str) -> Optional[dict]:
         # Rigor count-split (viva-superpowers #285): the pins-vs-acceptance-vs-
         # expected-fail verdict ledger, so views can render "pins 2/2 ·
         # acceptance 1/2 · expected-fail behaved 1/1" instead of one conflated
-        # "gate: passed". gate_rigor delegates to viva_superpowers.study_verdict
+        # "gate: passed". gate_rigor delegates to discovery_engine.study.verdict
         # .verdict_count_split when importable, mirrors the buckets locally
         # otherwise. Render-only; best-effort.
         try:
@@ -997,7 +1057,7 @@ def load_study_detail_spec(ws_root: Path, name: str) -> Optional[dict]:
         # function in pbg-superpowers; render-only, never modifies study.yaml.
         # Defensive: degrade silently if pbg-superpowers isn't importable.
         try:
-            from viva_superpowers.study_verdict import preregistration_status
+            from discovery_engine.study.verdict import preregistration_status
             ps = preregistration_status(spec)
             if isinstance(ps, dict) and ps.get("preregistered"):
                 spec["preregistration_status"] = ps
@@ -1018,10 +1078,10 @@ def load_study_detail_spec(ws_root: Path, name: str) -> Optional[dict]:
 
         # Wave 3b #25 — attach the derived lifecycle floor to each finding (the
         # report-data path so the SPA renders the chip without a JS recompute).
-        # Defensive: a missing viva_superpowers.study_verdict.lifecycle_floor
+        # Defensive: a missing discovery_engine.study.verdict.lifecycle_floor
         # leaves findings untouched (the chip then shows only the authored state).
         try:
-            from viva_superpowers.study_verdict import lifecycle_floor as _lf
+            from discovery_engine.study.verdict import lifecycle_floor as _lf
             for _f in (spec.get("findings") or []):
                 if not isinstance(_f, dict) or "_lifecycle_floor" in _f:
                     continue
@@ -1656,7 +1716,7 @@ _COMPLETE_STATUSES = {"complete", "completed", "ran", "done"}
 def _latest_outcomes(spec: dict) -> tuple[dict, dict]:
     """Resolve the study's authoritative per-test outcomes from the single
     *canonical* run (see ``_canonical_run``), mirroring the client's
-    ``viva_superpowers.study_outcomes.canonical_outcomes``.
+    ``discovery_engine.study.outcomes.canonical_outcomes``.
 
     Previously this aggregated last-run-wins across ALL runs and ignored the
     ``canonical:`` flag, so the report (client, canonical-run) and the study

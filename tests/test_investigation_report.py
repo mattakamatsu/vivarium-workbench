@@ -141,6 +141,8 @@ def test_sourcing_data_shape_and_provenance(tmp_path):
                       # Background / "simulated world" prose, glossary, guidelines,
                       # how-to-read, and the creation date for the masthead.
                       "biological_story", "glossary", "guidelines", "how_to_read",
+                      # the discovery engine's "what to do next" projection (RFC-0007)
+                      "discovery",
                       "created",
                       # deterministic cross-study synthesis (finding-first report)
                       "synthesis"}
@@ -316,15 +318,18 @@ def test_model_topology_is_fully_guarded():
     assert _model_topology("/no/such/ws", {"baseline": [{"name": "x"}]}) is None
 
 
-def test_template_renders_loom_view_and_light_markdown():
-    """The Model section prefers the resolved loom view, and authored conclusions
-    are rendered through the light-markdown helper (no raw ## headers)."""
+def test_template_renders_compact_model_card_and_light_markdown():
+    """The Model section renders a COMPACT model card (composite id + topology
+    counts) rather than the full per-study bigraph, and authored conclusions are
+    rendered through the light-markdown helper (no raw ## headers)."""
     from pathlib import Path
     import vivarium_workbench
     tpl = (Path(vivarium_workbench.__file__).parent
            / "templates" / "investigation-report.html").read_text(encoding="utf-8")
-    assert "function loomTopoSVG(" in tpl
-    assert "s.model_topology ? loomTopoSVG(s.model_topology)" in tpl
+    # the compact card reads the resolved topology and renders process/compartment/
+    # link COUNTS (the full interactive bigraph lives only in the live workbench)
+    assert "const _topo=s.model_topology" in tpl
+    assert "compartment" in tpl and "link" in tpl
     assert "function mdLite(" in tpl
     assert "mdLite(conclusion)" in tpl
 
@@ -518,6 +523,32 @@ def test_synthesis_separates_status_and_classifies_evidence(tmp_path):
     assert claim["trap"] == "unsupported" and claim["reuse-ok"] == "supported"
 
 
+def test_findings_dict_gap_shape_does_not_crash_synthesis():
+    """A gap-analysis synthesis study carries ``findings`` as a dict
+    ``{entries: [...], summary: {...}}`` (a shape chain_derivation recognises),
+    not the v4 list. The report builder must normalise it instead of indexing
+    ``findings[0]`` (regression: mbp-06 raised ``KeyError: 0``)."""
+    from vivarium_workbench.lib.investigation_report import (
+        _findings_list, _syn_oneline, _build_synthesis)
+
+    # normaliser accepts both shapes and the empty/None cases
+    assert _findings_list({"findings": [{"id": "F-1"}]}) == [{"id": "F-1"}]
+    gap = {"findings": {"entries": [{"signature": "g1", "description": "A gap here. More."}],
+                        "summary": {"axis_A_count": 1}}}
+    assert _findings_list(gap) == [{"signature": "g1", "description": "A gap here. More."}]
+    assert _findings_list({"findings": None}) == []
+    assert _findings_list({"findings": {}}) == []   # dict without entries
+    assert _findings_list({}) == []
+
+    # one-line falls back to a gap entry's description when there's no claim/summary
+    assert _syn_oneline(gap).startswith("A gap here")
+
+    # the whole synthesis survives a dict-findings study (was KeyError: 0)
+    studies = [{"slug": "mbp-06-gap-analysis", "title": "Gap analysis", **gap}]
+    syn = _build_synthesis({}, studies, {})
+    assert any(s["slug"] == "mbp-06-gap-analysis" for s in syn["studies_index"])
+
+
 def test_report_studies_are_cards_in_main_no_supplement():
     """Studies render as collapsible cards in a single main 'Studies' section
     (renderStudies → renderStudy), and the Technical supplement is removed, so
@@ -540,29 +571,34 @@ def test_report_studies_are_cards_in_main_no_supplement():
 
 
 def test_card_template_wires_figure_first_section7_slots():
-    """Each study card renders the §7 figure-first narrative: question (the serif
-    lead) → hypothesis + discriminating control → model + key assumptions →
-    decisive figure → finding → verdict → primary limitation → downstream
-    state-transfer, with the supporting material in a collapsed Technical record.
-    Guards the slot order + the graceful degrade (no display flag → plain
-    Visualizations section, not an empty decisive-figure slot)."""
+    """Each study card renders the figure-first narrative with the full study text
+    INLINE (no hidden dropdowns): background → verdict → decisive figure → finding →
+    model & approach (model + hypothesis/experiment + key assumptions) → primary
+    limitation → downstream state-transfer → technical record (inline, not collapsed).
+    Guards the slot set + the graceful degrade (no display flag → plain Visualizations
+    section, not an empty decisive-figure slot)."""
     from pathlib import Path as _P
     import vivarium_workbench as _vw
     tpl = (_P(_vw.__file__).parent / "templates" / "investigation-report.html").read_text(encoding="utf-8")
     i = tpl.index("function renderStudy(")
     card = tpl[i:tpl.index("function reportMode(", i)]
-    # the eight §7 slot labels are wired into the card
-    for slot in ("Hypothesis & discriminating control", "Model & key assumptions",
+    # the slot labels wired into the card — Background is new; Hypothesis + Model are
+    # consolidated into "Model & approach".
+    for slot in ("Background", "Model & approach",
                  "Decisive figure", "Finding", "Verdict", "Primary limitation",
                  "Downstream state-transfer"):
         assert slot in card, slot
+    # the study's conceptual background + the consolidated model/approach are built
+    assert "bgBody" in card and "s.concept" in card
+    assert "modelApproachBody" in card
     # figures are split by the declared display intent, not all dumped inline
     assert "anyFigFlagged" in card
     assert "im.display==='primary'" in card and "im.display==='mechanism'" in card
     # graceful degrade: no flag anywhere → a plain Visualizations section
     assert "'Visualizations'" in card
-    # supporting material collapses into one Technical record expander
-    assert 'details class="exp tech-record"' in card
+    # supporting material is shown INLINE as part of the study — no collapsed dropdown
+    assert 'details class="exp tech-record"' not in card
+    assert 'tech-record-inline' in card
     # the §7 data fields are consumed
     assert "s.primary_limitation" in card and "s.handoff" in card
     assert "s.honest_caveat" in card and "s.proposed_controls" in card
@@ -607,3 +643,113 @@ def test_string_evidence_in_finding_does_not_crash_report(tmp_path):
     data = build_report_data(tmp_path, "syn")  # must not raise
     html = render_html(data)
     assert len(html) > 0
+
+
+# --- headless-browser regression: Plotly figures revealed by a card expand -------
+
+def _plotly_fig_html(div_id="figdiv"):
+    return (
+        '<html><head><meta charset="utf-8"></head><body>'
+        f'<div id="{div_id}" class="plotly-graph-div" style="height:320px;width:100%;"></div>'
+        '<script type="text/javascript">window.PLOTLYENV=window.PLOTLYENV||{};'
+        f'Plotly.newPlot("{div_id}",[{{"x":[1,2,3],"y":[2,1,3],"type":"scatter"}}],'
+        '{"height":320},{"responsive":true});</script></body></html>'
+    )
+
+
+# Simulates a reveal whose layout has NOT settled when the class flips (width
+# grows from 0 over 0.5s): the first post-reveal sweep sees a ~0px figure.
+_SLOW_REVEAL_CSS = (
+    "@keyframes g{from{width:0;overflow:hidden}to{width:100%}}"
+    ".card:not(.collapsed) .study-detail{animation:g .5s linear both}"
+)
+
+_DRAWN_JS = """() => { const fs=[...document.querySelectorAll('figure.embedded-plotly')];
+  return fs.length>0 && fs.every(f=>{ const s=f.querySelector('.plotly-holder svg.main-svg');
+    return !!s && s.getBoundingClientRect().width>2; }); }"""
+
+
+def _expand_report(tmp_path, slow_reveal):
+    pytest = __import__("pytest")
+    sync_api = pytest.importorskip("playwright.sync_api")
+    ws = _ws(tmp_path)
+    viz = ws / "studies" / "reuse-ok" / "viz"
+    viz.mkdir(parents=True, exist_ok=True)
+    for i in range(3):
+        (viz / f"interactive{i}.html").write_text(_plotly_fig_html(f"figdiv{i}"), encoding="utf-8")
+    out = render_investigation_report(ws, "src")
+    assert "embedded-plotly" in out.read_text(encoding="utf-8")
+    p = sync_api.sync_playwright().start()
+    try:
+        try:
+            browser = p.chromium.launch()
+        except Exception as e:  # browser binary not installed
+            pytest.skip(f"chromium unavailable: {e}")
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        errs = []
+        page.on("pageerror", lambda e: errs.append(str(e)))
+        page.goto(out.as_uri())
+        page.wait_for_function("typeof Plotly==='object'")
+        if slow_reveal:
+            page.add_style_tag(content=_SLOW_REVEAL_CSS)
+        card = page.locator("section.card", has=page.locator("figure.embedded-plotly")).first
+        assert "collapsed" in (card.get_attribute("class") or "")
+        # collapsed => 0px: the guard must NOT have rendered anything blank
+        page.wait_for_timeout(400)
+        assert page.evaluate("document.querySelectorAll('figure.embedded-plotly svg.main-svg').length") == 0
+        assert page.evaluate("document.querySelectorAll('figure.embedded-plotly[data-pl-rendered]').length") == 0
+        card.locator(".card-h").click()          # expand as a user would
+        return p, browser, page, errs
+    except BaseException:
+        p.stop()
+        raise
+
+
+def test_collapsed_card_plotly_figures_render_on_expand(tmp_path):
+    """Expanding a collapsed study card must draw its interactive Plotly figures."""
+    p, browser, page, errs = _expand_report(tmp_path, slow_reveal=False)
+    try:
+        page.wait_for_function(_DRAWN_JS, timeout=4000)
+        assert not errs, errs
+    finally:
+        browser.close(); p.stop()
+
+
+def test_plotly_figures_render_when_reveal_layout_settles_late(tmp_path):
+    """Regression: the lazy renderer used to give up permanently on a figure that
+    was revealed but not yet laid out (single rAF / short timeout sweep), leaving
+    a blank box. It must retry until the figure has a real width, then draw once."""
+    p, browser, page, errs = _expand_report(tmp_path, slow_reveal=True)
+    try:
+        page.wait_for_function(_DRAWN_JS, timeout=4000)
+        # each figure drawn exactly once (idempotent)
+        assert page.evaluate(
+            "[...document.querySelectorAll('figure.embedded-plotly')].every(f=>f.querySelectorAll('.plot-container').length===1)")
+        assert not errs, errs
+    finally:
+        browser.close(); p.stop()
+
+
+def test_study_keep_carries_conclusion_verdicts():
+    # architecture-review #6: conclusion_verdicts is authored by the engine and
+    # rendered by the study page + single_study_report; it must not be silently
+    # dropped from the investigation-report study payload (the _STUDY_KEEP filter).
+    from vivarium_workbench.lib.investigation_report import _STUDY_KEEP
+
+    assert "conclusion_verdicts" in _STUDY_KEEP
+    # the payload filter (build_report_data) keeps only fields in _STUDY_KEEP;
+    # prove a study's conclusion_verdicts survives that projection.
+    spec = {"conclusion_verdicts": {"biological_validation": "pass"}, "junk_field": 1}
+    kept = {k: spec.get(k) for k in _STUDY_KEEP if spec.get(k) is not None}
+    assert kept.get("conclusion_verdicts") == {"biological_validation": "pass"}
+    assert "junk_field" not in kept  # whitelist stays bounded
+
+
+def test_report_has_top_download_html_button(tmp_path):
+    """A download-HTML control sits in the report topbar, so the open-in-browser
+    report can be saved without returning to the Export menu. Must stay
+    self-contained (DOM-serialized, no network)."""
+    ws = _ws(tmp_path)
+    html = render_html(build_report_data(ws, "src"))
+    assert 'id="dl-html-btn"' in html and "__dlPageHtml" in html
+    assert "fetch(" not in html          # still self-contained — no network

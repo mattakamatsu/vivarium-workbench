@@ -31,13 +31,12 @@ import json
 from pathlib import Path
 from typing import Any, Callable
 
-from viva_superpowers.workspace_paths import WorkspacePaths
+from discovery_engine.workspace_paths import WorkspacePaths
 from vivarium_workbench.lib import linkage_index
 from vivarium_workbench.lib.investigation_members import investigation_member_slugs
-from viva_superpowers import rigor
-from viva_superpowers import viz_freshness
-
-
+from discovery_engine.reporting import rigor
+from discovery_engine.viz import freshness as viz_freshness
+from vivarium_workbench.lib.cycle_cache import cached_run_cycle
 # ---------------------------------------------------------------------------
 # Item shape + ranking
 # ---------------------------------------------------------------------------
@@ -301,7 +300,7 @@ def _unregistered_confirmatory_items(slug: str, spec: dict) -> list[dict]:
     if rigor._study_type(spec) != "confirmatory":
         return []
     try:
-        from viva_superpowers.study_verdict import preregistration_status
+        from discovery_engine.study.verdict import preregistration_status
         pre = preregistration_status(spec)
     except Exception:  # noqa: BLE001 — defensive cross-module import
         return []
@@ -351,7 +350,7 @@ def _primary_test_failed(spec: dict) -> bool:
     result, not a primary failure). Unclassified counts as primary so a real
     failure is never silently missed. Tolerant: missing outcomes → False."""
     try:
-        from viva_superpowers.study_verdict import canonical_outcomes
+        from discovery_engine.study.verdict import canonical_outcomes
         outcomes = canonical_outcomes(spec)
     except Exception:  # noqa: BLE001
         return False
@@ -372,7 +371,7 @@ def _diagnostic_branch_items(slug: str, spec: dict) -> list[dict]:
     high-severity prompt to seed a diagnostic study.
     """
     try:
-        from viva_superpowers.study_verdict import roll_up_verdict
+        from discovery_engine.study.verdict import roll_up_verdict
         result = roll_up_verdict(spec).get("result")
     except Exception:  # noqa: BLE001 — defensive
         return []
@@ -579,8 +578,8 @@ def _narrative_gap_items(ws_root: Path, inv_slug: str, wp: "WorkspacePaths",
     unavailable (so the scan degrades, never raises).
     """
     try:
-        from viva_superpowers.argument_store import derive_argument
-        from viva_superpowers.narrative import audit, narrate
+        from discovery_engine.projection.argument import derive_argument
+        from discovery_engine.projection.narrative import audit, narrate
     except Exception:  # noqa: BLE001
         return []
     studies_by_slug = {slug: spec for slug, spec in _member_studies(wp, inv_spec)}
@@ -603,6 +602,35 @@ def _narrative_gap_items(ws_root: Path, inv_slug: str, wp: "WorkspacePaths",
             (f"Add the missing evidence, or seed follow-up study {fu.get('id', '')}.").rstrip(),
         ))
     return out
+
+
+# Run statuses that count as "the study produced evidence" — matches the set
+# discovery_engine.study.status treats as a completed run when deriving the
+# execution axis. A study with none of these has not run, so the run-derived
+# checks below have nothing to verify for it (and must not report it as passing).
+_COMPLETED_RUN_STATUSES = frozenset({"complete", "completed", "ran", "done"})
+
+# Checks whose verdict is read from a study's latest RUN artifacts (report.json,
+# test_diff.json). For a study that has never run there is no artifact to read, so
+# it is "none to check" — NOT a silent pass. These use the evaluated-study count
+# as their denominator instead of the full member count (issue #1618, bug 3).
+_RUN_DERIVED_KINDS = frozenset({"hard_gate", "test_regression"})
+
+
+def _study_has_completed_run(ws_root: Path, slug: str, spec: dict,
+                             wp: WorkspacePaths) -> bool:
+    """True when the study has at least one completed run (study.yaml ``runs[]``
+    or its runs.db). Best-effort; never raises. Mirrors the run-evidence signal
+    the status-axis derivation uses, so "evaluated" here means the same thing the
+    graph card means by "Completed"."""
+    try:
+        from vivarium_workbench.lib.investigation_status import study_run_rows
+        for r in study_run_rows(ws_root, slug, spec, wp):
+            if str(r.get("status") or "").strip().lower() in _COMPLETED_RUN_STATUSES:
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
 
 
 def scan_investigation(
@@ -672,7 +700,17 @@ def scan_investigation(
     except Exception:  # noqa: BLE001
         _known_ids = set()
 
+    # How many member studies have actually run (produced ≥1 completed run). The
+    # run-derived checks use this as their denominator so a never-run study reads
+    # "none to check" rather than being counted as silently passing.
+    evaluated_count = 0
+
     for slug, spec in member_pairs:
+        try:
+            if _study_has_completed_run(ws_root, slug, spec, wp):
+                evaluated_count += 1
+        except Exception:  # noqa: BLE001
+            pass
         try:
             items.extend(_unresolved_composite_items(slug, spec, _known_ids))
         except Exception:  # noqa: BLE001
@@ -729,6 +767,12 @@ def scan_investigation(
             except Exception:  # noqa: BLE001
                 pass
 
+    # Signal 8 — figures the cycle's frontier calls broken/missing/stale (same records).
+    try:
+        items.extend(_viz_figure_items(ws_root, inv_slug))
+    except Exception:  # noqa: BLE001
+        pass
+
     items.sort(key=lambda i: (
         _SEVERITY_RANK.get(i["severity"], 99), i["kind"], i["ref"]
     ))
@@ -737,12 +781,16 @@ def scan_investigation(
     summary["member_count"] = member_count
     summary["ac_total"] = ac_total
     summary["ac_covered"] = ac_covered
+    # Studies that have run — so the UI can distinguish "nothing to attend to"
+    # (genuinely all clear) from "nothing has run yet" (not clear, just unevaluated).
+    summary["evaluated_count"] = evaluated_count
 
     return {
         "investigation": inv_slug,
         "items": items,
         "summary": summary,
         "checks": _checks(summary, member_count, ac_total, ac_covered,
+                          evaluated_count=evaluated_count,
                           include_phantom=observables_for_ref is not None),
     }
 
@@ -769,12 +817,21 @@ _CHECK_CATALOG = [
 
 
 def _checks(summary: dict, member_count: int, ac_total: int, ac_covered: int,
-            *, include_phantom: bool) -> list[dict]:
+            *, include_phantom: bool, evaluated_count: int | None = None) -> list[dict]:
     """Per-check live rollup: {kind, label, mode, flagged, examined, passing}.
 
     Pure projection of the summary + denominators — invents no new judgment.
+
+    ``evaluated_count`` is how many member studies have actually run. The
+    run-derived checks (``_RUN_DERIVED_KINDS``) use it as their denominator so a
+    never-run study reads "none to check" (examined 0) instead of being counted
+    as a silent pass — the dishonest "Hard gates passing" / "No behavior-test
+    regressions" on an unrun study (issue #1618, bug 3). Defaults to
+    ``member_count`` so a direct caller that omits it keeps the old behavior.
     """
     by_kind = summary.get("by_kind") or {}
+    if evaluated_count is None:
+        evaluated_count = member_count
     out: list[dict] = []
     for kind, label, mode in _CHECK_CATALOG:
         if kind == "phantom_observable" and not include_phantom:
@@ -783,7 +840,8 @@ def _checks(summary: dict, member_count: int, ac_total: int, ac_covered: int,
         if mode == "coverage":
             examined, passing = ac_total, ac_covered
         else:
-            examined, passing = member_count, max(0, member_count - flagged)
+            denom = evaluated_count if kind in _RUN_DERIVED_KINDS else member_count
+            examined, passing = denom, max(0, denom - flagged)
         out.append({
             "kind": kind, "label": label, "mode": mode,
             "flagged": flagged, "examined": examined, "passing": passing,
@@ -868,8 +926,70 @@ def _uncalibrated_debts(spec: dict) -> list[dict]:
     return out
 
 
-def _stale_viz_debts(spec: dict) -> list[dict]:
+def viz_figure_records(ws_root, inv_slug: str, only_study: str | None = None) -> list[dict]:
+    """The cycle's ``visual x figure`` validation records for an investigation (the very
+    records the frontier's ``viz_*`` items are projected from), so this scan and the
+    frontier cannot disagree. Defensive: ``[]`` when the engine / viz inventory is
+    unavailable."""
+    try:
+        from discovery_engine import discover
+        _, _inv, studies = discover.load_cycle_inputs(ws_root, inv_slug)
+        if only_study is not None:
+            studies = {k: v for k, v in studies.items() if k == only_study}
+        vstate = discover.viz_inventory(Path(ws_root), inv_slug, studies)
+        # Source the figure records from the cycle the frontier itself runs (the public
+        # `discover.run_cycle` path) rather than reaching into `validation._figure_freshness`,
+        # so this stays within the engine import allowlist and the two cannot disagree.
+        cyc = cached_run_cycle(discover, _inv, studies, viz_state=vstate)
+        vals = (cyc.get("validations") if isinstance(cyc, dict) else []) or []
+        return [r for r in vals
+                if isinstance(r, dict) and r.get("type") == "visual" and r.get("scope") == "figure"]
+    except Exception:  # noqa: BLE001
+        import logging
+        logging.getLogger(__name__).exception(
+            "viz_figure_records: engine figure-freshness validator failed; "
+            "needs-attention viz items may disagree with the frontier")
+        return []
+
+
+_VIZ_CRIT_KIND = {"broken_stub": "viz_broken", "unrendered": "viz_missing", "stale": "viz_stale"}
+
+
+def _viz_figure_items(ws_root, inv_slug: str) -> list[dict]:
     out: list[dict] = []
+    for rec in viz_figure_records(ws_root, inv_slug):
+        crit = (rec.get("criteria") or [None])[0]
+        kind = _VIZ_CRIT_KIND.get(crit)
+        if kind is None:
+            continue
+        tgt = str(rec.get("target") or "")
+        study = tgt[4:].partition("/")[0] if tgt.startswith("fig:") else None
+        out.append(_item(
+            kind, "medium" if kind == "viz_broken" else "low", study, tgt,
+            {"viz_broken": "Figure declared but not renderable",
+             "viz_missing": "Figure not yet rendered",
+             "viz_stale": "Figure stale vs latest run"}[kind],
+            "; ".join(str(f) for f in rec.get("findings") or []),
+            "; ".join(str(f) for f in rec.get("recommendations") or [] if f)))
+    return out
+
+
+def _stale_viz_debts(spec: dict, viz_records: list[dict] | None = None) -> list[dict]:
+    """Stale/unrendered/broken figures as epistemic debts. When the cycle's visual
+    records are supplied (``viz_figure_records``) they are the source of truth; the
+    legacy ``freshness``/``stale`` spec markers remain only as a fallback."""
+    out: list[dict] = []
+    if viz_records is not None:
+        for rec in viz_records:
+            crit = (rec.get("criteria") or [None])[0]
+            if crit not in _VIZ_CRIT_KIND:
+                continue
+            ref = str(rec.get("target") or "visualization").rpartition("/")[2]
+            out.append(_debt(
+                "viz-stale", ref,
+                "; ".join(str(f) for f in rec.get("findings") or []) or f"Visualization '{ref}' is {crit}.",
+                "low"))
+        return out
     for v in (spec.get("visualizations") or []):
         if not isinstance(v, dict):
             continue
@@ -883,14 +1003,14 @@ def _stale_viz_debts(spec: dict) -> list[dict]:
     return out
 
 
-def open_epistemic_debts(spec: dict) -> list[dict]:
+def open_epistemic_debts(spec: dict, viz_records: list[dict] | None = None) -> list[dict]:
     """Harvest a study's OPEN epistemic debts (item 15 — negative knowledge).
 
     Returns a severity-sorted list of ``{"kind", "ref", "note", "severity"}``
     where ``kind`` is one of ``claim-untested | control-absent |
     metric-uncalibrated | alternative-not-excluded | region-unexplored |
-    viz-stale``. PURE; reuses :mod:`viva_superpowers.rigor` +
-    :mod:`viva_superpowers.viz_freshness` rather than reinventing the harvest, so
+    viz-stale``. PURE; reuses :mod:`discovery_engine.reporting.rigor` +
+    :mod:`discovery_engine.viz.freshness` rather than reinventing the harvest, so
     it can't drift from the scorecard. Tolerant of a minimal/empty spec.
     """
     spec = spec or {}
@@ -936,7 +1056,7 @@ def open_epistemic_debts(spec: dict) -> list[dict]:
     debts.extend(_uncalibrated_debts(spec))
 
     # 5. stale visualizations (viz-freshness markers).
-    debts.extend(_stale_viz_debts(spec))
+    debts.extend(_stale_viz_debts(spec, viz_records))
 
     # 6. remaining uncertainties → unexplored regions.
     di = spec.get("discovery_implications") or {}

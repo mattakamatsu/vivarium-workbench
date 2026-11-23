@@ -543,6 +543,7 @@ def discover_declared_figure_charts(study_dir: Path,
     """
     out: list[dict] = []
     seen_keys: set[str] = set()
+    seen_paths: set[Path] = set()
     url_base = Path(ws_root) if ws_root is not None else Path(study_dir)
     for entry in (visualizations or []):
         if not isinstance(entry, dict):
@@ -580,7 +581,13 @@ def discover_declared_figure_charts(study_dir: Path,
             try:
                 rel = fig.relative_to(url_base).as_posix()
             except ValueError:
-                rel = fig.name
+                # Robust against a relative url_base or a symlinked workspace
+                # root (/tmp -> /private/tmp): resolve both before falling back
+                # to the bare filename (which 404s under any nested layout).
+                try:
+                    rel = fig.resolve().relative_to(Path(url_base).resolve()).as_posix()
+                except ValueError:
+                    rel = fig.name
             rec = {**meta, "key": key, "iframe_url": f"/{rel}", "media": iframe_media}
         else:
             try:
@@ -604,8 +611,56 @@ def discover_declared_figure_charts(study_dir: Path,
         # even if the resolved file happens to carry a stamped meta sidecar
         # (that would attribute provenance the study author didn't declare).
         rec["run_id"] = None
+        # The underlying figure-file stem, so build_study_charts_payload can
+        # dedup this declared record against a same-file static chart (which is
+        # keyed by stem) even though this record is keyed by the study name.
+        rec["fig_stem"] = fig.stem
         out.append(rec)
         seen_keys.add(key)
+        try:
+            seen_paths.add(fig.resolve())
+        except OSError:
+            pass
+    # Name-agnostic fall-through (parity with the downloadable report's
+    # investigation_report._embed_html_figures): any committed viz/**/*.html not
+    # already surfaced above becomes an iframe figure, even when no
+    # ``visualizations[]`` entry's name equals its stem (or none exists).
+    viz_dir = Path(study_dir) / "viz"
+    try:
+        html_files = (sorted(viz_dir.rglob("*.html"), key=lambda p: p.as_posix())
+                      if viz_dir.is_dir() else [])
+    except OSError:
+        html_files = []
+    for fig in html_files:
+        try:
+            if fig.name == "model-loom.html" or not fig.is_file():
+                continue  # model-loom is reserved for the Model section
+            # viz/report_card/<card>.html are the Tests-tab report cards
+            # (verdict pills + Δ meters, rendered by report_card_section.render_
+            # report_cards_section). They are NOT visualizations — swept up here
+            # they showed as blank "CHART <verdict-name>" iframes in the
+            # Visualizations tab (live dashboard AND the published snapshot).
+            # Keep them out of the charts list; they still render in Tests.
+            if "report_card" in fig.relative_to(viz_dir).parts:
+                continue
+            resolved = fig.resolve()
+            if resolved in seen_paths or fig.stem in seen_keys:
+                continue
+            try:
+                rel = fig.relative_to(url_base).as_posix()
+            except ValueError:
+                try:
+                    rel = resolved.relative_to(Path(url_base).resolve()).as_posix()
+                except ValueError:
+                    rel = fig.name
+            rec = {**_static_chart_meta(fig), "key": fig.stem,
+                   "iframe_url": f"/{rel}", "media": "html",
+                   "source": "declared", "freshness": "declared", "run_id": None}
+        except Exception:
+            continue
+        out.append(rec)
+        seen_paths.add(resolved)
+        seen_keys.add(fig.stem)
     return out
 
 
@@ -1616,7 +1671,7 @@ def _render_perf_sweep_charts(conn) -> list[dict]:
 def latest_run_row(runs_db) -> dict | None:
     """Newest runs_meta row as {run_id, completed_at, generation_id, emitter_path},
     tolerating older DBs missing the optional columns. Mirrors
-    viva_superpowers.run_registry.latest_run (not importable here)."""
+    discovery_engine.study.run_registry.latest_run (not importable here)."""
     runs_db = Path(runs_db)
     if not runs_db.is_file():
         return None
@@ -1695,8 +1750,21 @@ def build_study_charts_payload(ws_root, name: str, *, hide_superseded: bool = Fa
     import yaml as _yaml
 
     from vivarium_workbench.lib.simulations_index import discover_default_baseline_db
-    from viva_superpowers.viz_freshness import chart_freshness, manifest_diff
     from vivarium_workbench.lib.workspace_paths import WorkspacePaths
+
+    # Per-chart freshness badges are an OPTIONAL enhancement sourced from
+    # discovery_engine.viz.freshness. When the discovery_engine installed in the
+    # running server's env predates that module (a version skew), charts must
+    # still render — just without the badge — rather than 500-ing the whole
+    # endpoint on an unguarded import. Degrade to "untracked" freshness.
+    try:
+        from discovery_engine.viz.freshness import chart_freshness, manifest_diff
+    except Exception:  # ImportError, or a partial/broken engine install
+        def manifest_diff(_study_dir, _visualizations):
+            return None
+
+        def chart_freshness(_study_dir, _entry, _latest):
+            return "untracked"
 
     # Layout-aware: a study may live nested under
     # investigations/<inv>/studies/<slug>/ rather than the flat studies/<slug>/.
@@ -1729,13 +1797,48 @@ def build_study_charts_payload(ws_root, name: str, *, hide_superseded: bool = Fa
             live_charts = render_study_charts(runs_db, run_name=None)
     for c in live_charts:
         c.setdefault("source", "live")
+    # The Visualizations tab holds VISUALIZATIONS. A live per-test card that
+    # carries no rendered figure (no svg/img/iframe) is not one: it is either a
+    # derived-scalar "Computed scalar readout (no time series)" or an
+    # "unresolved: no measure.path" stub — a gate RESULT graded from run data.
+    # Split those out into `gate_results` so the UI can surface them under
+    # Simulations › Results, where run-derived results belong, instead of
+    # cluttering Visualizations with figureless cards.
+    def _is_figure(c: dict) -> bool:
+        return bool(c.get("svg") or c.get("img") or c.get("srcdoc") or c.get("iframe_url"))
+    gate_results = [c for c in live_charts if not _is_figure(c)]
+    live_charts = [c for c in live_charts if _is_figure(c)]
     static_charts = discover_static_study_charts(charts_dir, hide_superseded=hide_superseded)
     # Declared figure visualizations resolved to self-contained chart records so
     # they embed in both the live dashboard and the static report snapshot.
     # Deduped against static_charts by key.
+    # Pass the RESOLVED workspace root (_wp.root), not the raw ws_root argument:
+    # study_dir (and the figure paths derived from it) come back absolute/resolved
+    # via WorkspacePaths, so a relative ws_root (e.g. Path('.') under
+    # publish.build_bundle) would make iframe_url's `fig.relative_to(ws_root)`
+    # raise and fall back to a bare `multibody.html` — which 404s in the static
+    # snapshot and shows every interactive figure as "unavailable".
     declared_figs = discover_declared_figure_charts(
-        study_dir, (spec or {}).get("visualizations") or [], ws_root=ws_root)
+        study_dir, (spec or {}).get("visualizations") or [], ws_root=_wp.root)
     if declared_figs:
+        # A declared visualization may point at a committed charts/<stem>.svg
+        # that discover_static_study_charts ALSO surfaced (keyed by file STEM).
+        # When the declaration carries a custom NAME, the two describe ONE file
+        # under two keys (study name vs stem), so the by-key merge below misses
+        # and the figure renders twice in the Visualizations tab. Drop the static
+        # duplicate for such renamed declarations — the declared record wins (it
+        # carries the study-authored name/caption/display order).
+        #
+        # When the declaration's key EQUALS the stem (no custom name), the by-key
+        # merge already dedupes it, and the STATIC record is the one kept — it
+        # carries the per-chart freshness badge, which the declared record does
+        # not. So only drop static charts shadowed by a *renamed* declaration.
+        declared_renamed_stems = {
+            c.get("fig_stem") for c in declared_figs
+            if c.get("fig_stem") and c.get("key") != c.get("fig_stem")
+        }
+        static_charts = [
+            c for c in static_charts if c.get("key") not in declared_renamed_stems]
         static_keys = {c.get("key") for c in static_charts}
         # A study's ``embed_visualizations`` are rendered separately as iframes
         # (study-detail tab + the report), so a declared figure that is ALSO an
@@ -1808,8 +1911,10 @@ def build_study_charts_payload(ws_root, name: str, *, hide_superseded: bool = Fa
         "study": name,
         "schema_version": (spec or {}).get("schema_version"),
         "charts": live_charts + static_charts,
+        "gate_results": gate_results,
         "db_exists": db_exists,
         "data_store": data_store,
         "static_count": len(static_charts),
         "live_count": len(live_charts),
+        "gate_result_count": len(gate_results),
     }

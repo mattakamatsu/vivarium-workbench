@@ -2,7 +2,7 @@
 
 Covers the new display surfaces for the gate-class distinctions:
   * ``gate_rigor.verdict_count_split`` — pins vs acceptance vs expected-fail
-    buckets (delegates to viva_superpowers.study_verdict when #285 is
+    buckets (delegates to discovery_engine.study.verdict when #285 is
     installed; local mirror otherwise).
   * ``behavior_test_card`` — per-row gate_class / expected-fail badges and the
     split ledger in the card summary; an expected-fail control never renders
@@ -250,6 +250,34 @@ def test_provenance_renders_versions_when_importable():
     # chip should render; and no absolute paths are baked into the block.
     assert 'id="provenance"' in html
     assert str(Path.home()) not in html
+
+
+def test_provenance_flags_uncommitted_tree(tmp_path):
+    # A git repo with an uncommitted (never-committed) file: the report's
+    # Workspace-commit row must say the commit doesn't capture the state
+    # (issue #1618, bug 10) rather than imply a clean, reproducible checkout.
+    import subprocess
+
+    def _git(*args):
+        subprocess.run(["git", *args], cwd=str(tmp_path), check=True,
+                       capture_output=True, text=True)
+    _git("init")
+    _git("config", "user.email", "t@t")
+    _git("config", "user.name", "t")
+    (tmp_path / "README.md").write_text("x")
+    _git("add", "-A")
+    _git("commit", "-m", "init")
+
+    info = _provenance_info(tmp_path)
+    assert info.get("workspace_dirty") is False
+    assert "uncommitted" not in _render_provenance(info)
+
+    # Now leave an uncommitted study on disk.
+    (tmp_path / "studies").mkdir()
+    (tmp_path / "studies" / "s1.yaml").write_text("name: s1\n")
+    info = _provenance_info(tmp_path)
+    assert info.get("workspace_dirty") is True
+    assert "uncommitted changes" in _render_provenance(info)
 
 
 # ---------------------------------------------------------------------------

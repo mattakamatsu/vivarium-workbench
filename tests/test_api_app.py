@@ -143,7 +143,7 @@ def test_switching_tabs_does_not_steal_a_different_tabs_cookie(
     tab A's background fetch runs, and tab B's next plain (header-less)
     navigation — which can only resolve via the cookie — silently rendered
     tab A's workspace instead of its own."""
-    from viva_superpowers import workspace_catalog
+    from discovery_engine.integration import workspace_catalog
     from vivarium_workbench.lib import session_registry
     session_registry.clear()
 
@@ -185,6 +185,7 @@ def test_switching_tabs_does_not_steal_a_different_tabs_cookie(
     assert r.headers.get("X-VW-Session") == "tab-B"
 
 
+@pytest.mark.plugin
 def test_switch_build_aligns_cookie_on_its_own_response(client, monkeypatch):
     """item 78: /api/source/switch-build must align the cookie on ITS OWN
     response, the same as /api/source/switch already does — this is what a
@@ -195,8 +196,9 @@ def test_switch_build_aligns_cookie_on_its_own_response(client, monkeypatch):
     session_registry.clear()
 
     import vivarium_workbench.api.app as api_app
+    from vivarium_workbench_sms import source_build_views as sbv  # the SMS provider's route (step P2 Builds B3)
     monkeypatch.setattr(
-        api_app._source_build_views, "switch_build",
+        sbv, "switch_build",
         lambda body, **kw: (
             {"ok": True, "source": {"path": "/tmp/managed-build", "name": None}},
             200,
@@ -216,7 +218,7 @@ def test_switch_build_aligns_cookie_on_its_own_response(client, monkeypatch):
 def test_session_header_takes_precedence_for_binding(client, tmp_path, monkeypatch):
     """The X-VW-Session id is the session key used for per-session binding: a
     switch carrying the header binds THAT id (preferred over cookie/minted)."""
-    from viva_superpowers import workspace_catalog
+    from discovery_engine.integration import workspace_catalog
     from vivarium_workbench.lib import session_registry
     session_registry.clear()
     ws = tmp_path / "ws_hdr"
@@ -240,6 +242,12 @@ def test_simulations_empty_workspace(client):
     body = r.json()
     assert body["simulations"] == [] and body["current"] is None
     assert body["total"] == 0 and body["offset"] == 0 and body["limit"] is None
+
+
+@pytest.mark.plugin
+def test_simulations_empty_workspace_reports_the_remote_source(client):
+    """Providers on, the SMS listing answers ``remote`` (with no listing backend it is ``None``)."""
+    body = client.get("/api/simulations").json()
     # SWR remote-source provenance (added with non-blocking remote fetch): shape is
     # stable; the state value varies (refreshing/stale/unavailable) so don't pin it.
     assert set(body["remote"]) == {"state", "as_of", "error"}
@@ -396,7 +404,6 @@ def test_saved_visualizations_empty(client):
 
 def test_saved_visualizations_typed(client, monkeypatch):
     payload = {
-        "parsimony_available": True,
         "saved": [{"study": "s1", "name": "ecoli_3d",
                    "pack_url": "/studies/s1/viz/3d/ecoli_3d.pack.json",
                    "meta_url": None, "n_placed": 1200, "created": 1700000000,
@@ -408,7 +415,6 @@ def test_saved_visualizations_typed(client, monkeypatch):
     monkeypatch.setattr(api_app._saved_viz, "build_saved_visualizations",
                         lambda ws: payload)
     b = client.get("/api/saved-visualizations").json()
-    assert b["parsimony_available"] is True
     sv = b["saved"][0]
     assert sv["name"] == "ecoli_3d" and sv["n_placed"] == 1200
     assert sv["viewer_url"] == "http://x"
@@ -457,8 +463,9 @@ def test_study_charts_empty_workspace(client):
     assert r.status_code == 200
     body = r.json()
     assert body == {
-        "study": "dnaa-1", "schema_version": None, "charts": [],
+        "study": "dnaa-1", "schema_version": None, "charts": [], "gate_results": [],
         "db_exists": False, "data_store": None, "static_count": 0, "live_count": 0,
+        "gate_result_count": 0,
     }
 
 
@@ -2703,26 +2710,29 @@ class TestWorkCompositeDiffRoute:
 # ---------------------------------------------------------------------------
 
 class TestSourceBuildsRoute:
+    #: The SMS provider's route (step P3, K2c): without the plugin it is not mounted.
+    pytestmark = pytest.mark.plugin
+
     def test_always_200(self, client, monkeypatch):
         """GET /api/source/builds always returns HTTP 200."""
-        from vivarium_workbench.lib import workspace_deps_views as wdv
-        monkeypatch.setattr(wdv, "build_source_builds", lambda: {"builds": [], "error": None})
+        from vivarium_workbench_sms import source_build_views as sbv
+        monkeypatch.setattr(sbv, "build_source_builds", lambda: {"builds": [], "error": None})
         r = client.get("/api/source/builds")
         assert r.status_code == 200
 
     def test_returns_builds_list_and_error(self, client, monkeypatch):
         """Body carries builds[] and error (null or string)."""
-        from vivarium_workbench.lib import workspace_deps_views as wdv
-        monkeypatch.setattr(wdv, "build_source_builds", lambda: {"builds": [], "error": None})
+        from vivarium_workbench_sms import source_build_views as sbv
+        monkeypatch.setattr(sbv, "build_source_builds", lambda: {"builds": [], "error": None})
         body = client.get("/api/source/builds").json()
         assert "builds" in body
         assert isinstance(body["builds"], list)
 
     def test_degraded_when_sms_api_down(self, client, monkeypatch):
         """When sms-api is down, builds=[] and error carries a reason (still 200)."""
-        from vivarium_workbench.lib import workspace_deps_views as wdv
+        from vivarium_workbench_sms import source_build_views as sbv
         monkeypatch.setattr(
-            wdv, "build_source_builds",
+            sbv, "build_source_builds",
             lambda: {"builds": [], "error": "connection refused"},
         )
         r = client.get("/api/source/builds")
@@ -2731,9 +2741,13 @@ class TestSourceBuildsRoute:
         assert body["builds"] == []
         assert body["error"] == "connection refused"
 
+    @pytest.mark.plugin
     def test_source_builds_in_openapi(self, client):
+        # The SMS plugin's model (vivarium_workbench_sms.models, step P3 M1), served under the same schema name.
+        from vivarium_workbench_sms.models import SourceBuilds
+
         components = client.get("/openapi.json").json()["components"]["schemas"]
-        assert "SourceBuilds" in components
+        assert components[SourceBuilds.__name__]["properties"].keys() == SourceBuilds.model_fields.keys()
 
 
 class TestWorkspacesRoute:
@@ -3147,17 +3161,21 @@ class TestStaticRoutes:
         # A missing *asset* (not the HTML entry) still 404s — only the entry is guarded.
         assert client.get("/bigraph-loom/assets/index.js").status_code == 404
 
-    def test_parsimony_404_when_no_dir(self, client, monkeypatch):
-        monkeypatch.setattr(api_app._static_serving, "parsimony_viewer_dir", lambda: None)
-        r = client.get("/parsimony-viewer/")
+    def test_contributed_viewer_404_when_no_dir(self, client, monkeypatch):
+        monkeypatch.setattr(api_app._static_serving,
+                            "contributed_viewer_bundle_dir",
+                            lambda pkg, subdir="viewer": None)
+        r = client.get("/contributed-viewer/viva_parsimony/")
         assert r.status_code == 404
 
-    def test_parsimony_serves_when_present(self, client, tmp_path, monkeypatch):
+    def test_contributed_viewer_serves_when_present(self, client, tmp_path, monkeypatch):
         pv = tmp_path / "pv"
         pv.mkdir()
         (pv / "index.html").write_text("<pv/>")
-        monkeypatch.setattr(api_app._static_serving, "parsimony_viewer_dir", lambda: pv)
-        r = client.get("/parsimony-viewer/")
+        monkeypatch.setattr(api_app._static_serving,
+                            "contributed_viewer_bundle_dir",
+                            lambda pkg, subdir="viewer": pv)
+        r = client.get("/contributed-viewer/viva_parsimony/")
         assert r.status_code == 200
         assert r.text == "<pv/>"
         assert r.headers["cache-control"] == "no-store"
@@ -4183,23 +4201,26 @@ class TestJobStatusRoutes:
 
     # -- remote-run-status (lib.remote_run_jobs.manager) ---------------------
 
+    @pytest.mark.plugin
     def test_remote_run_jobs_list_200(self, client, monkeypatch):
-        from vivarium_workbench.lib import remote_run_jobs
+        from vivarium_workbench_sms import remote_run_jobs
         monkeypatch.setattr(remote_run_jobs, "manager", _FakeManager(recent=[{"job_id": "rr1"}]))
         r = client.get("/api/remote-run-status")
         assert r.status_code == 200
         assert r.json() == {"jobs": [{"job_id": "rr1"}]}
 
+    @pytest.mark.plugin
     def test_remote_run_single_job_200(self, client, monkeypatch):
-        from vivarium_workbench.lib import remote_run_jobs
+        from vivarium_workbench_sms import remote_run_jobs
         job = _FakeJob({"job_id": "rr9", "steps": [{"name": "fetch", "status": "done"}]})
         monkeypatch.setattr(remote_run_jobs, "manager", _FakeManager(jobs={"rr9": job}))
         r = client.get("/api/remote-run-status?job_id=rr9")
         assert r.status_code == 200
         assert r.json() == {"job_id": "rr9", "steps": [{"name": "fetch", "status": "done"}]}
 
+    @pytest.mark.plugin
     def test_remote_run_missing_404(self, client, monkeypatch):
-        from vivarium_workbench.lib import remote_run_jobs
+        from vivarium_workbench_sms import remote_run_jobs
         monkeypatch.setattr(remote_run_jobs, "manager", _FakeManager(jobs={}))
         r = client.get("/api/remote-run-status?job_id=ghost")
         assert r.status_code == 404
@@ -4207,10 +4228,16 @@ class TestJobStatusRoutes:
 
     def test_routes_in_openapi(self, client):
         paths = client.get("/openapi.json").json()["paths"]
-        for p in ("/api/investigation-run-unblocked-status", "/api/remote-run-status"):
+        for p in ("/api/investigation-run-unblocked-status",):
             assert p in paths and "get" in paths[p], p
         schemas = client.get("/openapi.json").json()["components"]["schemas"]
         assert "JobStatusPayload" in schemas
+
+    @pytest.mark.plugin
+    def test_the_remote_run_status_route_in_openapi(self, client):
+        """The SMS provider's job-status route (mounted only with the plugin)."""
+        paths = client.get("/openapi.json").json()["paths"]
+        assert "/api/remote-run-status" in paths and "get" in paths["/api/remote-run-status"]
 
 
 # ===========================================================================
@@ -4234,7 +4261,7 @@ class TestCsrfMiddleware:
     def test_same_origin_post_passes(self, client, monkeypatch):
         # Origin host == Host ('testserver') → reaches the route (here a 400,
         # not a 403 — it passed the guard).
-        from viva_superpowers import workspace_catalog
+        from discovery_engine.integration import workspace_catalog
         monkeypatch.setattr(workspace_catalog, "list_workspaces", lambda: [])
         r = client.post(
             "/api/source/switch",
@@ -4245,7 +4272,7 @@ class TestCsrfMiddleware:
         assert r.json()["error"].endswith("is not a registered workspace")
 
     def test_no_origin_post_passes(self, client, monkeypatch):
-        from viva_superpowers import workspace_catalog
+        from discovery_engine.integration import workspace_catalog
         monkeypatch.setattr(workspace_catalog, "list_workspaces", lambda: [])
         r = client.post("/api/source/switch", json={"path": "/nope"})
         assert r.status_code != 403
@@ -4253,7 +4280,7 @@ class TestCsrfMiddleware:
 
     def test_env_disabled_post_passes(self, client, monkeypatch):
         monkeypatch.setenv("VIVARIUM_DASHBOARD_DISABLE_CSRF", "1")
-        from viva_superpowers import workspace_catalog
+        from discovery_engine.integration import workspace_catalog
         monkeypatch.setattr(workspace_catalog, "list_workspaces", lambda: [])
         r = client.post(
             "/api/source/switch",
@@ -4274,7 +4301,7 @@ class TestCsrfMiddleware:
         # X-Forwarded-Host instead (simulating a reverse-proxy hop that
         # rewrote Host to an internal address). Only passes with the env set.
         monkeypatch.setenv("VIVARIUM_WORKBENCH_TRUST_PROXY", "1")
-        from viva_superpowers import workspace_catalog
+        from discovery_engine.integration import workspace_catalog
         monkeypatch.setattr(workspace_catalog, "list_workspaces", lambda: [])
         r = client.post(
             "/api/source/switch",
@@ -4309,7 +4336,7 @@ class TestCsrfMiddleware:
         monkeypatch.setenv(
             "VIVARIUM_WORKBENCH_ALLOWED_ORIGINS", "http://localhost:8080"
         )
-        from viva_superpowers import workspace_catalog
+        from discovery_engine.integration import workspace_catalog
         monkeypatch.setattr(workspace_catalog, "list_workspaces", lambda: [])
         r = client.post(
             "/api/source/switch",
@@ -4344,7 +4371,7 @@ class TestSourceSwitchRoute:
         assert r.json() == {"error": "missing 'path'"}
 
     def test_unregistered_path_400(self, client, tmp_path, monkeypatch):
-        from viva_superpowers import workspace_catalog
+        from discovery_engine.integration import workspace_catalog
         monkeypatch.setattr(workspace_catalog, "list_workspaces", lambda: [])
         p = str(tmp_path / "nope")
         r = client.post("/api/source/switch", json={"path": p})
@@ -4354,7 +4381,7 @@ class TestSourceSwitchRoute:
     def test_switch_binds_session_not_global(self, client, tmp_path, monkeypatch):
         """Slice 4: a switch is PER SESSION — it binds the caller's session and
         leaves the process-global root (and other sessions) untouched."""
-        from viva_superpowers import workspace_catalog
+        from discovery_engine.integration import workspace_catalog
         from vivarium_workbench.lib import _root, session_registry
         session_registry.clear()
         ws = tmp_path / "ws2"
@@ -4392,20 +4419,23 @@ class TestSourceSwitchRoute:
 # (sms-api NETWORK routes — every test monkeypatches the lib sms-api names)
 # ===========================================================================
 class TestSourceBuildRemoteRoute:
+    #: The SMS provider's route (step P3, K2c): without the plugin it is not mounted.
+    pytestmark = pytest.mark.plugin
+
     def test_missing_repo_branch_400(self, client):
         r = client.post("/api/source/build-remote", json={"repo": "x"})
         assert r.status_code == 400
         assert r.json() == {"error": "repo and branch are required"}
 
     def test_no_commit_502(self, client, monkeypatch):
-        from vivarium_workbench.lib import source_build_views as sbv
+        from vivarium_workbench_sms import source_build_views as sbv
 
         class _Client:
             def __init__(self, base=None):
                 pass
 
             def register_branch_head(self, repo, branch):
-                from vivarium_workbench.lib.sms_api_client import register_branch_head_legacy
+                from vivarium_workbench_sms.sms_api_client import register_branch_head_legacy
                 return register_branch_head_legacy(self, repo, branch)
 
             def latest_simulator(self, repo, branch):
@@ -4417,15 +4447,15 @@ class TestSourceBuildRemoteRoute:
         assert r.json() == {"error": "could not resolve branch HEAD via sms-api"}
 
     def test_sms_api_error_502(self, client, monkeypatch):
-        from vivarium_workbench.lib import source_build_views as sbv
-        from vivarium_workbench.lib.sms_api_client import SmsApiError
+        from vivarium_workbench_sms import source_build_views as sbv
+        from vivarium_workbench_sms.sms_api_client import SmsApiError
 
         class _Client:
             def __init__(self, base=None):
                 pass
 
             def register_branch_head(self, repo, branch):
-                from vivarium_workbench.lib.sms_api_client import register_branch_head_legacy
+                from vivarium_workbench_sms.sms_api_client import register_branch_head_legacy
                 return register_branch_head_legacy(self, repo, branch)
 
             def latest_simulator(self, repo, branch):
@@ -4437,14 +4467,14 @@ class TestSourceBuildRemoteRoute:
         assert r.json() == {"error": "sms-api: boom"}
 
     def test_happy_path(self, client, monkeypatch):
-        from vivarium_workbench.lib import source_build_views as sbv
+        from vivarium_workbench_sms import source_build_views as sbv
 
         class _Client:
             def __init__(self, base=None):
                 pass
 
             def register_branch_head(self, repo, branch):
-                from vivarium_workbench.lib.sms_api_client import register_branch_head_legacy
+                from vivarium_workbench_sms.sms_api_client import register_branch_head_legacy
                 return register_branch_head_legacy(self, repo, branch)
 
             def latest_simulator(self, repo, branch):
@@ -4464,15 +4494,22 @@ class TestSourceBuildRemoteRoute:
             "repo": "https://github.com/x/y", "branch": "main", "commit": "c0ffee",
         }
 
+    @pytest.mark.plugin
     def test_route_in_openapi(self, client):
         paths = client.get("/openapi.json").json()["paths"]
         assert "/api/source/build-remote" in paths
         assert "post" in paths["/api/source/build-remote"]
+        # The SMS plugin's model (vivarium_workbench_sms.models, step P3 M1), served under the same schema name.
+        from vivarium_workbench_sms.models import BuildRemoteResponse
+
         schemas = client.get("/openapi.json").json()["components"]["schemas"]
-        assert "BuildRemoteResponse" in schemas
+        assert schemas[BuildRemoteResponse.__name__]["properties"].keys() == BuildRemoteResponse.model_fields.keys()
 
 
 class TestSourceSwitchBuildRoute:
+    #: The SMS provider's route (step P3, K2c): without the plugin it is not mounted.
+    pytestmark = pytest.mark.plugin
+
     @staticmethod
     def _entry(sim_id=5):
         return {
@@ -4487,7 +4524,7 @@ class TestSourceSwitchBuildRoute:
         assert r.json() == {"error": "missing 'simulator_id'"}
 
     def test_listing_error_502(self, client, monkeypatch):
-        from vivarium_workbench.lib import source_build_views as sbv
+        from vivarium_workbench_sms import source_build_views as sbv
         monkeypatch.setattr(sbv, "SmsApiClient", lambda base=None: object())
         monkeypatch.setattr(
             sbv, "list_build_sources",
@@ -4498,7 +4535,7 @@ class TestSourceSwitchBuildRoute:
         assert r.json() == {"error": "sms-api unavailable: tunnel down"}
 
     def test_not_found_404(self, client, monkeypatch):
-        from vivarium_workbench.lib import source_build_views as sbv
+        from vivarium_workbench_sms import source_build_views as sbv
         monkeypatch.setattr(sbv, "SmsApiClient", lambda base=None: object())
         monkeypatch.setattr(
             sbv, "list_build_sources", lambda c: {"builds": [self._entry(99)]},
@@ -4508,8 +4545,8 @@ class TestSourceSwitchBuildRoute:
         assert r.json() == {"error": "build 5 not found"}
 
     def test_materialize_error_502(self, client, monkeypatch):
-        from vivarium_workbench.lib import source_build_views as sbv
-        from vivarium_workbench.lib.sms_api_client import SmsApiError
+        from vivarium_workbench_sms import source_build_views as sbv
+        from vivarium_workbench_sms.sms_api_client import SmsApiError
         monkeypatch.setattr(sbv, "SmsApiClient", lambda base=None: object())
         monkeypatch.setattr(
             sbv, "list_build_sources", lambda c: {"builds": [self._entry(5)]},
@@ -4527,7 +4564,7 @@ class TestSourceSwitchBuildRoute:
         assert r.json() == {"error": "materialize failed: no tarball"}
 
     def test_happy_path_repoints(self, client, tmp_path, monkeypatch):
-        from vivarium_workbench.lib import source_build_views as sbv
+        from vivarium_workbench_sms import source_build_views as sbv
         from vivarium_workbench.lib import _root
         cache = tmp_path / "session-clone"
         cache.mkdir()
@@ -4598,54 +4635,58 @@ class TestSourceSwitchBuildRoute:
 
 # ===========================================================================
 # C-state-3c: POST /api/remote-run-start (manager.submit pipeline job)
-# Every external (auth, git, sms-api, manager) is monkeypatched on the lib
-# builder — no real network/git/auth.
+# Every external (auth, git, sms-api, manager) is monkeypatched on the plugin
+# view's modules (remote_pipeline_views, step P2 Runs a2) — no real network/git/auth.
 # ===========================================================================
 class TestRemoteRunStartRoute:
+    #: The SMS provider's route (step P3, K2c): without the plugin it is not mounted.
+    pytestmark = pytest.mark.plugin
+
     def test_not_authenticated_401(self, client, monkeypatch):
-        from vivarium_workbench.lib import remote_run_views as rrv
-        monkeypatch.setattr(rrv.github_auth, "current_session", lambda: None)
+        from vivarium_workbench_sms import remote_pipeline_views as pv
+        monkeypatch.setattr(pv.github_auth, "current_session", lambda: None)
         r = client.post("/api/remote-run-start", json={"study": "s"})
         assert r.status_code == 401
         assert r.json() == {"error": "not authenticated"}
 
     def test_missing_study_400(self, client, monkeypatch):
-        from vivarium_workbench.lib import remote_run_views as rrv
-        monkeypatch.setattr(rrv.github_auth, "current_session", lambda: object())
+        from vivarium_workbench_sms import remote_pipeline_views as pv
+        monkeypatch.setattr(pv.github_auth, "current_session", lambda: object())
         r = client.post("/api/remote-run-start", json={"study": "   "})
         assert r.status_code == 400
         assert r.json() == {"error": "study is required"}
 
     def test_happy_path_202(self, client, tmp_path, monkeypatch):
-        from vivarium_workbench.lib import remote_run_views as rrv
+        from vivarium_workbench_sms import remote_pipeline_views as pv
+        from vivarium_workbench_sms import sms_legacy
 
         class _Job:
             job_id = "JX"
 
         captured = {}
 
-        monkeypatch.setattr(rrv.github_auth, "current_session", lambda: object())
-        monkeypatch.setattr(rrv.git_status, "has_origin_remote", lambda ws: True)
-        monkeypatch.setattr(rrv.git_status, "remote_repo_url", lambda ws: "https://github.com/x/y")
+        monkeypatch.setattr(pv.github_auth, "current_session", lambda: object())
+        monkeypatch.setattr(pv.git_status, "has_origin_remote", lambda ws: True)
+        monkeypatch.setattr(pv.git_status, "remote_repo_url", lambda ws: "https://github.com/x/y")
         spec_file = tmp_path / "study.yaml"
         spec_file.write_text("baseline: []\n")
-        monkeypatch.setattr(rrv.study_spec, "study_spec_path", lambda ws, name: spec_file)
-        monkeypatch.setattr(rrv.study_spec, "study_dir", lambda ws, name: tmp_path)
-        monkeypatch.setattr(rrv, "load_spec", lambda p: {"baseline": [], "readouts": []})
+        monkeypatch.setattr(pv.study_spec, "study_spec_path", lambda ws, name: spec_file)
+        monkeypatch.setattr(pv.study_spec, "study_dir", lambda ws, name: tmp_path)
+        monkeypatch.setattr(sms_legacy, "load_spec", lambda p: {"baseline": [], "readouts": []})
         import subprocess as _sp
         monkeypatch.setattr(
-            rrv.subprocess, "run",
+            pv.subprocess, "run",
             lambda *a, **k: _sp.CompletedProcess(args=[], returncode=0, stdout="feature/x\n"),
         )
-        monkeypatch.setattr(rrv, "SmsApiClient", lambda base=None: object())
-        monkeypatch.setattr(rrv, "_sms_api_base", lambda: "http://sms.local")
+        monkeypatch.setattr(sms_legacy, "SmsApiClient", lambda base=None: object())
+        monkeypatch.setattr(sms_legacy, "_sms_api_base", lambda: "http://sms.local")
 
         def _submit(study, worker_fn):
             captured["study"] = study
             captured["worker"] = worker_fn
             return _Job()
 
-        monkeypatch.setattr(rrv.manager, "submit", _submit)
+        monkeypatch.setattr(pv.remote_run_jobs.manager, "submit", _submit)
 
         r = client.post("/api/remote-run-start", json={"study": "study-a"})
         assert r.status_code == 202
@@ -4653,57 +4694,63 @@ class TestRemoteRunStartRoute:
         assert captured["study"] == "study-a"
         assert callable(captured["worker"])
 
-    def _wire_happy(self, rrv, tmp_path, monkeypatch, captured):
+    def _wire_happy(self, pv, tmp_path, monkeypatch, captured):
         """Monkeypatch every external for a happy submit; capture PipelineCtx kwargs."""
+        from vivarium_workbench_sms import sms_legacy
+
         class _Job:
             job_id = "JX"
-        monkeypatch.setattr(rrv.github_auth, "current_session", lambda: object())
-        monkeypatch.setattr(rrv.git_status, "has_origin_remote", lambda ws: True)
-        monkeypatch.setattr(rrv.git_status, "remote_repo_url", lambda ws: "https://github.com/x/y")
+        monkeypatch.setattr(pv.github_auth, "current_session", lambda: object())
+        monkeypatch.setattr(pv.git_status, "has_origin_remote", lambda ws: True)
+        monkeypatch.setattr(pv.git_status, "remote_repo_url", lambda ws: "https://github.com/x/y")
         spec_file = tmp_path / "study.yaml"
         spec_file.write_text("baseline: []\n")
-        monkeypatch.setattr(rrv.study_spec, "study_spec_path", lambda ws, name: spec_file)
-        monkeypatch.setattr(rrv.study_spec, "study_dir", lambda ws, name: tmp_path)
-        monkeypatch.setattr(rrv, "load_spec", lambda p: {"baseline": [], "readouts": []})
+        monkeypatch.setattr(pv.study_spec, "study_spec_path", lambda ws, name: spec_file)
+        monkeypatch.setattr(pv.study_spec, "study_dir", lambda ws, name: tmp_path)
+        monkeypatch.setattr(sms_legacy, "load_spec", lambda p: {"baseline": [], "readouts": []})
         import subprocess as _sp
         monkeypatch.setattr(
-            rrv.subprocess, "run",
+            pv.subprocess, "run",
             lambda *a, **k: _sp.CompletedProcess(args=[], returncode=0, stdout="feature/x\n"),
         )
-        monkeypatch.setattr(rrv, "SmsApiClient", lambda base=None: object())
-        monkeypatch.setattr(rrv, "_sms_api_base", lambda: "http://sms.local")
+        monkeypatch.setattr(sms_legacy, "SmsApiClient", lambda base=None: object())
+        monkeypatch.setattr(sms_legacy, "_sms_api_base", lambda: "http://sms.local")
 
         def _ctx(**kwargs):
             captured.update(kwargs)
             return object()
-        monkeypatch.setattr(rrv, "PipelineCtx", _ctx)
-        monkeypatch.setattr(rrv, "run_remote_pipeline", lambda j, ctx: None)
-        monkeypatch.setattr(rrv.manager, "submit", lambda study, worker_fn: _Job())
+        monkeypatch.setattr(pv.remote_run_jobs, "PipelineCtx", _ctx)
+        monkeypatch.setattr(pv.remote_run_jobs, "run_remote_pipeline", lambda j, ctx: None)
+        monkeypatch.setattr(pv.remote_run_jobs.manager, "submit", lambda study, worker_fn: _Job())
 
     def test_run_parca_defaults_true_when_omitted(self, client, tmp_path, monkeypatch):
         # Legacy raw-JSON contract: an OMITTED run_parca runs ParCa (.get(..., True)).
         # The route must not let pydantic's None default flip it to False.
-        from vivarium_workbench.lib import remote_run_views as rrv
+        from vivarium_workbench_sms import remote_pipeline_views as pv
         captured = {}
-        self._wire_happy(rrv, tmp_path, monkeypatch, captured)
+        self._wire_happy(pv, tmp_path, monkeypatch, captured)
         r = client.post("/api/remote-run-start", json={"study": "study-a"})
         assert r.status_code == 202
         assert captured["run_parca"] is True
 
     def test_run_parca_explicit_false_preserved(self, client, tmp_path, monkeypatch):
-        from vivarium_workbench.lib import remote_run_views as rrv
+        from vivarium_workbench_sms import remote_pipeline_views as pv
         captured = {}
-        self._wire_happy(rrv, tmp_path, monkeypatch, captured)
+        self._wire_happy(pv, tmp_path, monkeypatch, captured)
         r = client.post("/api/remote-run-start", json={"study": "study-a", "run_parca": False})
         assert r.status_code == 202
         assert captured["run_parca"] is False
 
+    @pytest.mark.plugin
     def test_route_in_openapi(self, client):
         paths = client.get("/openapi.json").json()["paths"]
         assert "/api/remote-run-start" in paths
         assert "post" in paths["/api/remote-run-start"]
+        # The SMS plugin's model (vivarium_workbench_sms.models, step P3 M1), served under the same schema name.
+        from vivarium_workbench_sms.models import RemoteRunStartResponse
+
         schemas = client.get("/openapi.json").json()["components"]["schemas"]
-        assert "RemoteRunStartResponse" in schemas
+        assert schemas[RemoteRunStartResponse.__name__]["properties"].keys() == RemoteRunStartResponse.model_fields.keys()
 
 
 # ===========================================================================
@@ -6496,7 +6543,7 @@ def test_switch_returns_ready_materialization_and_status_polls(client, monkeypat
     ws = tmp_path / "wsx"
     ws.mkdir()
     (ws / "workspace.yaml").write_text("name: wsx\n")
-    from viva_superpowers import workspace_catalog
+    from discovery_engine.integration import workspace_catalog
     monkeypatch.setattr(workspace_catalog, "list_workspaces",
                         lambda: [{"path": str(ws), "name": "wsx"}])
 

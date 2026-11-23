@@ -152,7 +152,10 @@ describe('InspectorPanel Description block', () => {
     const { container, getByText } = render(
       <InspectorPanel selection={selection({ description: 'Hydrolyzes ATP.' })} />,
     );
-    expect(getByText('Description')).toBeTruthy();
+    // selection() is kind:'process', so the description renders under the process
+    // "Notes" section (InspectorPanel.ProcessDetail); the store path uses the
+    // "Description" heading instead.
+    expect(getByText('Notes')).toBeTruthy();
     expect(container.textContent).toContain('Hydrolyzes ATP.');
   });
 

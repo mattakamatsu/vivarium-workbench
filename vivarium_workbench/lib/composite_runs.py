@@ -212,7 +212,7 @@ def git_repo_identity(ws_root) -> dict:
     remote it falls back to the checkout directory name so the column still
     shows *something* identifying for a local-only workspace.
     """
-    out: dict = {"git_sha": None, "repo": None, "remote_url": None}
+    out: dict = {"git_sha": None, "repo": None, "remote_url": None, "dirty": None}
     if ws_root is None:
         return out
     import subprocess
@@ -227,6 +227,18 @@ def git_repo_identity(ws_root) -> dict:
             capture_output=True, text=True, check=True, timeout=5,
         ).stdout.strip()
         out["git_sha"] = sha or None
+    except Exception:  # noqa: BLE001 — best-effort provenance, never fatal
+        pass
+    # Whether the working tree is dirty at launch. `--porcelain` lists both
+    # modified-tracked AND untracked paths, so a study that was never committed
+    # (the exact #1618 bug 10 case) makes this True: the recorded git_sha does
+    # NOT fully capture what ran. None when git is absent / not a repo.
+    try:
+        status = subprocess.run(
+            ["git", "-C", str(ws_root), "status", "--porcelain"],
+            capture_output=True, text=True, check=True, timeout=5,
+        ).stdout
+        out["dirty"] = bool(status.strip())
     except Exception:  # noqa: BLE001 — best-effort provenance, never fatal
         pass
     try:
@@ -345,9 +357,9 @@ def build_run_manifest(*, spec_id, params, n_steps, emitter, emit_paths,
             "role": "declared",
             "repo": declared_environment.get("repo"),
             "ref": declared_environment.get("ref"),
-            # Filled when a W4 dispatch has resolved the declaration
-            # (comparison_pinning.resolve_comparison_pair threads the resolved
-            # commit + simulator_id through the caller's declared_environment);
+            # Filled when a dispatch has resolved the declaration and threaded
+            # the resolved commit + simulator_id through the caller's
+            # declared_environment (no production caller does today);
             # null otherwise — honest that the run declared the env but ran in
             # `primary` unresolved.
             "commit": declared_environment.get("commit"),
@@ -359,7 +371,8 @@ def build_run_manifest(*, spec_id, params, n_steps, emitter, emit_paths,
     return {
         "version": 2,
         "spec_id": spec_id,
-        "params": dict(params or {}),
+        # ``remote`` (where a remote run went, step 1c) is the row's routing record, not a reproduction input
+        "params": {k: v for k, v in (params or {}).items() if k != "remote"},
         "n_steps": int(n_steps) if n_steps is not None else None,
         "emitter": emitter,
         "emit_paths": list(emit_paths or []),
@@ -370,6 +383,10 @@ def build_run_manifest(*, spec_id, params, n_steps, emitter, emit_paths,
         "generation_id": generation_id,
         "code_version": {
             "git_sha": git_sha,
+            # Whether the workspace tree was dirty at launch. True means the
+            # recorded git_sha does NOT fully capture what ran — e.g. the study
+            # was never committed (issue #1618, bug 10). None when not a git repo.
+            "git_dirty": repo.get("dirty"),
             "package": pkg_version,
             # Repo identity of the workspace checkout the run launched from
             # (source-provenance). ``repo`` is a short human name (remote
@@ -404,7 +421,8 @@ def build_run_manifest(*, spec_id, params, n_steps, emitter, emit_paths,
 def save_metadata(conn, *, spec_id, run_id, params, label, started_at,
                   n_steps, log_path=None, generation_id=None,
                   workspace=None, emitter=None, study_slug=None,
-                  investigation_slug=None, origin="local", manifest=None):
+                  investigation_slug=None, origin="local", manifest=None,
+                  pkg=None):
     """Insert a run row (status='running') and, if ``workspace`` is given,
     append a 'started' event to the JSONL run log (durable metadata).
 
@@ -431,7 +449,7 @@ def save_metadata(conn, *, spec_id, run_id, params, label, started_at,
                 spec_id=spec_id, params=params, n_steps=n_steps,
                 emitter=emitter, emit_paths=[], runtime={}, origin=origin,
                 study=study_slug, generation_id=generation_id,
-                ws_root=workspace,
+                ws_root=workspace, pkg=pkg,
             )
         except Exception:  # noqa: BLE001 — best-effort, never block a run
             manifest = None
@@ -1254,7 +1272,7 @@ def collect_emit_paths_from_spec(spec: dict) -> list[str]:
     # defensively: an older viva_superpowers without the resolver simply yields
     # no readout-driven additions (the dashboard still works).
     try:
-        from viva_superpowers.readout_resolver import (
+        from discovery_engine.study.readout_resolver import (
             resolve_study_readouts, ResolvedReadout,
         )
     except ImportError:
@@ -1267,13 +1285,49 @@ def collect_emit_paths_from_spec(spec: dict) -> list[str]:
                 p = _norm(obs)
                 if p:
                     paths.add(p)
+    # A derived-scalar measure (e.g. `log10_enrichment`) is COMPUTED at evaluation time
+    # from a run observable (e.g. `enrichment_factor`); emitting the derived name captures
+    # nothing (the composite never produces it -> empty readout -> the gate can never
+    # close). Resolve each measure to the observables the run must actually emit via the
+    # viva_superpowers run-readiness mechanism, which reads the workspace's declared source
+    # observables. Falls back to the measure path for direct observables, config measures,
+    # or when the mechanism/declarations are unavailable (no behavior change then).
+    _req_obs = None
+    try:
+        from discovery_engine.study.evaluator import required_observables_for_measure as _req_obs
+    except ImportError:
+        _req_obs = None
+    _ws = None
+    if _req_obs is not None:
+        try:
+            from vivarium_workbench.lib._root import workspace_root as _wsr
+            _ws = _wsr()
+        except Exception:  # noqa: BLE001 — resolution is best-effort
+            _ws = None
     for t in (spec.get("tests") or []) + (spec.get("behavior_tests") or []):
         if not isinstance(t, dict):
             continue
-        m = t.get("measure") or {}
-        p = _norm(m.get("path"))
-        if p:
-            paths.add(p)
+        # ``measure`` is schema-typed ["string", "object"]: a string measure
+        # (e.g. a prose metric description) carries no path, so only dict
+        # measures contribute one. Guard so a string measure doesn't raise
+        # ``'str' object has no attribute 'get'`` and 500 study-run-baseline.
+        m = t.get("measure")
+        if not isinstance(m, dict):
+            continue
+        # A derived-scalar measure's own ``path`` is the name of a computed value,
+        # not an emittable observable — resolve it to the SOURCE observables the
+        # computer reads so the run emits those. Fall back to the literal path for
+        # a plain (non-derived) measure.
+        srcs = _req_obs(m, _ws) if _req_obs is not None else None
+        if srcs:
+            for s in srcs:
+                p = _norm(s)
+                if p:
+                    paths.add(p)
+        else:
+            p = _norm(m.get("path"))
+            if p:
+                paths.add(p)
     for v in (spec.get("visualizations") or []):
         if not isinstance(v, dict):
             continue
@@ -1328,6 +1382,26 @@ def inject_emitter_for_declared_paths(state: dict,
     if not declared_paths:
         return state
     paths = list(declared_paths)
+    # #1473: collect_emit_paths_from_spec unconditionally mirrors every declared
+    # path ``p`` under ``agents/0/p`` (v2ecoli single-cell composites scope their
+    # stores there, so the agent-scoped form is the one that carries data). A
+    # composite with NO ``agents`` store never materialises those mirrors, so
+    # wiring them records an empty ``{"agents": {"0": {...}}}`` into every
+    # history.state row. Drop a mirror only when (a) the state has no real
+    # ``agents`` map AND (b) its literal sibling ``p`` is itself declared — that
+    # precisely targets the spurious duplicates while preserving a standalone
+    # ``agents/...`` path (e.g. an ``agents`` map created at run time by a
+    # process output, whose only declared path is the agent-scoped one).
+    if not isinstance(state.get("agents"), dict):
+        declared_set = set(paths)
+        kept = []
+        for p in paths:
+            segs = [s for s in p.split("/") if s]
+            if (segs[:2] == ["agents", "0"] and len(segs) > 2
+                    and "/".join(segs[2:]) in declared_set):
+                continue  # spurious #1473 mirror of a literal declared path
+            kept.append(p)
+        paths = kept
     if "global_time" not in paths:
         paths.append("global_time")
 

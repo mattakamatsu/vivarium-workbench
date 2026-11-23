@@ -31,9 +31,11 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import tempfile
 import contextlib
@@ -98,7 +100,7 @@ _CAPABILITIES = ["initialize", "ping", "list_generators", "registry_catalog",
                  "scaffold_template", "authoring_validate", "authoring_create",
                  "viz_classes", "resolve_composite_state", "config_to_composite", "observables",
                  "study_readout_check", "attach_process_docs", "discover_composites", "composites_full",
-                 "validate_generated_visualization", "study_precheck", "run_study_analyses", "run_study", "run_investigation_analysis", "viz_class_inputs", "render_viz_doc", "viz_preview", "report_core_snapshot", "reexport_map", "data_sources_provider", "analysis_viewers", "find_candidates", "shutdown"]
+                 "validate_generated_visualization", "study_precheck", "run_study_analyses", "run_study", "run_investigation_analysis", "viz_class_inputs", "render_viz_doc", "viz_preview", "report_core_snapshot", "reexport_map", "data_sources_provider", "analysis_viewers", "shutdown"]
 
 _FRAMEWORK_PKGS = {
     "process_bigraph", "bigraph_schema", "bigraph_viz",
@@ -302,12 +304,6 @@ def _registry_catalog() -> dict:
             "inputs": inputs_schema,
             "outputs": outputs_schema,
         }
-        if kind in ("process", "step"):
-            try:
-                from vivarium_workbench.lib.contract_catalog import contract_audit_payload
-                _rec["contract_audit"] = contract_audit_payload(core, name)
-            except Exception:  # noqa: BLE001 - contract audit must never break the catalog
-                _rec["contract_audit"] = {"status": "error"}
         processes.append(_rec)
     # Also surface WORKSPACE-owned vivarium-bridge processes — vivarium-core
     # Steps injected into the WCM engine via the ecoli topology bridge
@@ -487,7 +483,7 @@ def _list_visualizations() -> dict:
         pass
 
     # Append report-card / test classes. They auto-register into
-    # viva_superpowers.post_sim.TEST_REGISTRY (REPORT_CARD_REGISTRY is the same
+    # discovery_engine.integration.post_sim.TEST_REGISTRY (REPORT_CARD_REGISTRY is the same
     # dict) when the modules that define them are imported — the same
     # import-time-registration contract as the Analysis classes above, so import
     # the card modules first. Surfaces them in the Registry's "Tests" tab.
@@ -496,7 +492,7 @@ def _list_visualizations() -> dict:
     except Exception:  # noqa: BLE001
         pass
     _seen_rc: set = set()
-    for _modname, _regattr in (("viva_superpowers.post_sim", "TEST_REGISTRY"),
+    for _modname, _regattr in (("discovery_engine.integration.post_sim", "TEST_REGISTRY"),
                                ("v2ecoli.workflow.post_sim", "REPORT_CARD_REGISTRY")):
         try:
             _mod = __import__(_modname, fromlist=[_regattr])
@@ -1500,11 +1496,40 @@ def _obs_available(params: dict) -> dict:
         state = (params or {}).get("state")
         schema = (params or {}).get("schema")
 
+    # #1471: realize the composite before collecting leaves. Both branches above
+    # hand us a raw generator *document* (build_generator output, or a parsed spec
+    # file), not a built composite. A store the document declares empty but that a
+    # process fills through its OUTPUT wires (e.g. ``vitals: {}`` written as
+    # ``vitals/<name>``) has no leaves in the document — so every such readout is
+    # flagged ``not_in_structure`` (never-fabricate), which permanently blocks the
+    # check-observables hard gate. Walking the raw document also surfaces the
+    # process node's own ``outputs``/``address``/``interval`` dict keys as if they
+    # were stores. ``Composite(...)`` runs ``initial_state()`` + the link_state
+    # pass, materialising the output-wired stores and dropping the process-node
+    # internals, so ``available_observables`` sees the REALIZED state tree its
+    # docstring asks for. Pre-filling the document is NOT an option (document
+    # values override ``initial_state()``). Realize only when a core is available;
+    # with no core we cannot build, so fall back to the raw document (the same
+    # degraded path static catalogs already take when ``_obs_build_core`` is None).
+    if core is not None:
+        try:
+            from process_bigraph import Composite
+            state = Composite({"state": state}, core=core).state
+        except Exception as e:  # noqa: BLE001
+            return {"__build_error__": f"composite realization failed: {e}"}
+
     try:
         available = available_observables(core, state, schema)
     except Exception as e:  # noqa: BLE001
         return {"__introspect_error__": f"observable introspection failed: {e}"}
-    return {"leaves": available.get("leaves", []) or [],
+    # Realizing the composite (above) introduces the framework's always-emitted
+    # ``global_time`` clock store. It is not a scientific observable a study
+    # readout targets — it is universally special-cased as the trajectory time
+    # axis (pinned in the composite card, SKIP-listed by the explorer) — and the
+    # raw-document path this replaces never surfaced it, so drop it to keep the
+    # observables list unchanged except for the now-visible output-wired stores.
+    leaves = [leaf for leaf in (available.get("leaves", []) or []) if leaf != "global_time"]
+    return {"leaves": leaves,
             "catalogs": available.get("catalogs", {}) or {}}
 
 
@@ -1580,25 +1605,20 @@ def _discover_composites() -> dict:
         merged = {}
     for gid, entry in merged.items():
         if isinstance(entry, dict) and entry.get("kind") == "generator":
-            # Count the composite's own process/step nodes (excluding the emitter)
-            # by building its doc from the registry spec — the generator just
-            # returns the node dict, so this doesn't instantiate the processes.
-            # Self-contained + guarded: None on any failure.
+            # #1574: do NOT build the composite document here just to count its
+            # process/step nodes. Building runs the generator's BODY, and a
+            # generator body may do arbitrary, expensive work with on-disk side
+            # effects (v2ecoli's `parca_prep` kicks off a full ParCa inside its
+            # body — ~163s, ~4.5 GB of untracked files — on a workspace with no
+            # cache). A read-only listing must never execute a generator body.
+            #
+            # The process count is not available as declared metadata, so it is
+            # computed lazily OFF the listing path: the frontend fills each
+            # card's "· N processes" badge on demand via /api/composite-resolve
+            # when (and only when) that specific card is viewed (see
+            # static/composite-card.js `_ensureCompositeProcCount`). Leaving
+            # n_processes None here triggers exactly that lazy fallback.
             n_proc = None
-            try:
-                from process_bigraph.composite_generator import (
-                    _REGISTRY as _REG, build_generator as _bg,
-                )
-                _spec = _REG.get(gid)
-                if _spec is not None:
-                    doc = _bg(_spec) or {}
-                    n_proc = sum(
-                        1 for v in doc.values()
-                        if isinstance(v, dict) and v.get("_type") in ("process", "step")
-                        and "Emitter" not in str(v.get("address") or "")
-                    )
-            except Exception:  # noqa: BLE001 — never block discovery on the count
-                n_proc = None
             out[gid] = {
                 "name": entry.get("name"),
                 "description": entry.get("description", ""),
@@ -1701,7 +1721,7 @@ def _run_study_analyses(params: dict) -> dict:
 
     Two kinds of analysis are dispatched, partitioned by base class:
 
-    - **Generic** record-based analyses — ``viva_superpowers.post_sim.AnalysisStep``
+    - **Generic** record-based analyses — ``discovery_engine.integration.post_sim.AnalysisStep``
       subclasses (e.g. viva-simularium's ``SimulariumAnalysis``) — run directly
       over a ``ResultsHandle`` built from the run's emitter output. These need no
       v2ecoli, so a plain workspace's analyses run in the flush. See
@@ -1738,7 +1758,7 @@ def _run_study_analyses(params: dict) -> dict:
     generic: list = []      # (name, params, cls)
     remaining: list = []    # entries handed to the v2ecoli path
     try:
-        from viva_superpowers.post_sim import (
+        from discovery_engine.integration.post_sim import (
             ANALYSIS_REGISTRY as _VIVA_REG,
             AnalysisStep as _AStep,
             Analysis as _LiveAnalysis,
@@ -1790,7 +1810,7 @@ def _run_generic_analyses(generic: list, store_paths, simulation_id, output_dir,
     if not store_paths:
         return [], [{"error": "no store path for generic analyses"}]
     try:
-        from viva_superpowers.post_sim import ResultsHandle
+        from discovery_engine.integration.post_sim import ResultsHandle
         from bigraph_schema import allocate_core
     except Exception as exc:  # noqa: BLE001
         return [], [{"error": f"viva_superpowers post-sim unavailable: {exc}"}]
@@ -2508,13 +2528,29 @@ def _build_viz_core():
         try:
             import importlib as _importlib
             import pkgutil as _pkgutil
-            _viz_pkg = _importlib.import_module(f"{package_name}.visualizations")
-            for _, _modname, _ in _pkgutil.iter_modules(_viz_pkg.__path__):
+            # Scan the `.visualizations` subpackage of the workspace package, of every
+            # workspace-module package (`_pkgs`), AND of every package that contributed
+            # a registered class. A viz class shipped by a DEPENDENCY package — e.g. the
+            # colony viz classes in `v2ecoli.visualizations`, not
+            # `{package_name}.visualizations` — would otherwise never be imported, so it
+            # never appears in `__subclasses__` below and its `local:` figures silently
+            # drop from the report.
+            _cand = {package_name} | set(_pkgs or ())
+            for _c in registry.values():
+                _mod = getattr(_c, "__module__", "")
+                if _mod:
+                    _cand.add(_mod.split(".")[0])
+            for _pkg in _cand:
                 try:
-                    _importlib.import_module(f"{package_name}.visualizations.{_modname}")
-                except Exception:  # noqa: BLE001 — best-effort, per module
-                    pass
-        except Exception:  # noqa: BLE001 — no .visualizations package is fine
+                    _viz_pkg = _importlib.import_module(f"{_pkg}.visualizations")
+                except Exception:  # noqa: BLE001 — no .visualizations subpackage is fine
+                    continue
+                for _, _modname, _ in _pkgutil.iter_modules(_viz_pkg.__path__):
+                    try:
+                        _importlib.import_module(f"{_pkg}.visualizations.{_modname}")
+                    except Exception:  # noqa: BLE001 — best-effort, per module
+                        pass
+        except Exception:  # noqa: BLE001 — discovery is best-effort
             pass
 
         def _walk(cls):
@@ -3024,6 +3060,12 @@ def _av_public_spec(viewer: dict, ws_root) -> dict:
         # viewers and they can never match a run.
         "requires": list(viewer.get("requires") or []),
         "targets": _av_resolve_targets(viewer, ws_root),
+        # An ``embed-3d`` (or any bundled) viewer declares the distribution that
+        # carries its webapp bundle; the workbench serves it generically at
+        # ``/contributed-viewer/<bundle_package>/`` with no package-specific core
+        # knowledge. ``bundle_subdir`` defaults to ``viewer`` server-side.
+        "bundle_package": viewer.get("bundle_package"),
+        "bundle_subdir": viewer.get("bundle_subdir"),
         "assets": {
             "js": list(assets.get("js") or []),
             "mount_id": assets.get("mount_id"),
@@ -3177,35 +3219,6 @@ _WS_CORE: dict = {}
 # installed package, but each package registers its OWN custom port types — e.g.
 # viva_munk's `pymunk_agent` — in its own build_core). Keyed by top-level package.
 _PKG_CORES: dict = {}
-
-try:
-    from bigraph_schema.matching import find_candidates as _find_candidates_impl
-    from bigraph_schema.schema import Site as _Site
-    FIND_CANDIDATES_AVAILABLE = True
-except Exception:  # noqa: BLE001 - workspace env may predate bigraph-schema 1.7.0
-    FIND_CANDIDATES_AVAILABLE = False
-
-
-def _find_candidates(params):
-    """Processes whose declared contract fits a requested face literal.
-    params: {"inputs": {port: type}, "outputs": {port: type}}. Returns
-    {"status","candidates":[{address,match,over_provides,fails}]}. Face-literal
-    only (contract_registry/open-Sites not surfaced yet)."""
-    if not FIND_CANDIDATES_AVAILABLE:
-        return {"status": "unavailable", "candidates": []}
-    try:
-        inputs = dict((params or {}).get("inputs") or {})
-        outputs = dict((params or {}).get("outputs") or {})
-        core = _get_workspace_core()
-        # A raw-dict _sort yields a None hole; the link schema must be resolved via core.access.
-        link = core.access({"_type": "link", "_inputs": inputs, "_outputs": outputs})
-        results = _find_candidates_impl(core, _Site(_sort=link))
-        candidates = [{"address": r.address, "match": r.match,
-                       "over_provides": list(getattr(r, "over_provides", []) or []),
-                       "fails": list(getattr(r, "fails", []) or [])} for r in results]
-        return {"status": "ok", "candidates": candidates}
-    except Exception as error:  # noqa: BLE001 - never 500 the worker
-        return {"status": "error", "error": str(error), "candidates": []}
 
 
 def _get_workspace_core():
@@ -4128,6 +4141,30 @@ def _run_process(params: dict) -> dict:
 _PROVISION_SITE_DIRNAME = "env-worker-site"
 
 
+def _workspace_site_leaf() -> str:
+    """A per-workspace subdir name for the provision site, or ``""`` when no
+    workspace is set.
+
+    The install site is prepended to ``sys.path``, so it MUST NOT be shared
+    between workspaces: on a host running several workbenches at once (the local
+    multi-workspace laptop), a single shared ``env-worker-site`` accumulates every
+    workspace's packages, and that cross-contaminated dir on ``sys.path`` makes
+    ``importlib.metadata`` discovery hang — the server accepts connections but
+    never responds. Namespacing the site by the absolute workspace path keeps each
+    workspace's provisioned packages isolated. The leaf is
+    ``<basename>-<8 hex of sha1(abspath)>`` (basename for legibility, hash for
+    uniqueness across same-named checkouts). Empty when ``_workspace`` is unset so
+    single-pod/two-pod deployments and tests keep the historical flat path.
+    """
+    ws = _workspace
+    if not ws:
+        return ""
+    ws_abs = os.path.abspath(ws)
+    digest = hashlib.sha1(ws_abs.encode("utf-8")).hexdigest()[:8]
+    base = os.path.basename(ws_abs.rstrip("/")) or "ws"
+    return f"{base}-{digest}"
+
+
 def _default_provision_target() -> str:
     """Pick a writable install dir for the running topology.
 
@@ -4137,11 +4174,20 @@ def _default_provision_target() -> str:
     hardcoded ``/scratch`` default raised ``PermissionError`` there, so fall back
     to a user-writable temp dir. Either topology can still pin an explicit path
     via ``VIVARIUM_ENV_WORKER_SITE``.
+
+    The site is namespaced per-workspace (``<base>/env-worker-site/<ws-leaf>``)
+    when a workspace is known, so concurrent workbenches on one host never share a
+    single install dir (see ``_workspace_site_leaf``). The shared parent still
+    hosts the cross-workspace ``pkg-cache`` wheel cache (``_provision_cache_dir``),
+    which is content-addressed and safe to share.
     """
     scratch = "/scratch"
     if os.path.isdir(scratch) and os.access(scratch, os.W_OK):
-        return os.path.join(scratch, _PROVISION_SITE_DIRNAME)
-    return os.path.join(tempfile.gettempdir(), _PROVISION_SITE_DIRNAME)
+        base = os.path.join(scratch, _PROVISION_SITE_DIRNAME)
+    else:
+        base = os.path.join(tempfile.gettempdir(), _PROVISION_SITE_DIRNAME)
+    leaf = _workspace_site_leaf()
+    return os.path.join(base, leaf) if leaf else base
 
 
 def _provision_target() -> str:
@@ -4198,8 +4244,61 @@ def _provision_cache_dir() -> "str | None":
         return None
 
 
+def _interpreter_has_pip(interpreter: str) -> bool:
+    """Does ``interpreter`` have an importable ``pip``?
+
+    uv-created venvs do NOT ship ``pip`` (#1575), so ``<py> -m pip install``
+    fails there with ``No module named pip`` and provisioning reports every
+    declared module as failed. We probe in-process when ``interpreter`` is this
+    worker (cheap, honors a monkeypatched ``find_spec`` in tests); for a foreign
+    interpreter we ask it directly."""
+    if interpreter == sys.executable:
+        try:
+            return importlib.util.find_spec("pip") is not None
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        proc = subprocess.run([interpreter, "-c", "import pip"],
+                              capture_output=True, timeout=30)
+        return proc.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _interpreter_can_import(interpreter: str, module: str) -> bool:
+    """Is ``module`` importable in ``interpreter``? In-process for this worker
+    (so a monkeypatched ``find_spec`` still drives the skip tests), else probed
+    out-of-process against the real target interpreter."""
+    if interpreter == sys.executable:
+        return importlib.util.find_spec(module) is not None
+    probe = ("import importlib.util, sys; "
+             f"sys.exit(0 if importlib.util.find_spec({module!r}) else 1)")
+    proc = subprocess.run([interpreter, "-c", probe],
+                          capture_output=True, timeout=60)
+    return proc.returncode == 0
+
+
+def _install_command(pkg: str, target: str, interpreter: str) -> "list[str] | None":
+    """The command to install ``pkg`` into ``target`` for ``interpreter``.
+
+    Prefer the interpreter's own ``pip`` when it has one; otherwise fall back to
+    ``uv pip install --python <interpreter>``, which installs without needing pip
+    inside the (uv-created) venv — the fix for #1575. Returns ``None`` when
+    neither is available, so the caller reports a clean failure instead of
+    crashing. ``--no-deps`` keeps the install cheap and hang-proof (see
+    _provision_modules)."""
+    if _interpreter_has_pip(interpreter):
+        return [interpreter, "-m", "pip", "install", "--no-deps", "--target", target, pkg]
+    uv = shutil.which("uv")
+    if uv:
+        return [uv, "pip", "install", "--no-deps",
+                "--python", interpreter, "--target", target, pkg]
+    return None
+
+
 def _provision_modules(specs: "list[dict] | None", *, target: "str | None" = None,
-                       timeout: float = 600.0) -> "list[dict]":
+                       timeout: float = 600.0,
+                       interpreter: "str | None" = None) -> "list[dict]":
     """pip-install each spec into ``target`` and make them importable.
 
     Returns one ``{name, ok, detail}`` per spec. Never raises.
@@ -4211,6 +4310,7 @@ def _provision_modules(specs: "list[dict] | None", *, target: "str | None" = Non
     any real install reuse wheels across restarts.
     """
     target = target or _provision_target()
+    interpreter = interpreter or sys.executable
     results: list[dict] = []
     try:
         os.makedirs(target, exist_ok=True)
@@ -4232,7 +4332,7 @@ def _provision_modules(specs: "list[dict] | None", *, target: "str | None" = Non
         imp = _import_name_for_spec(spec)
         if imp:
             try:
-                if importlib.util.find_spec(imp) is not None:
+                if _interpreter_can_import(interpreter, imp):
                     # Already importable here — no reinstall needed; the
                     # install_modules handler still re-scans discovery.
                     results.append({"name": name, "ok": True, "detail": "already importable"})
@@ -4255,9 +4355,15 @@ def _provision_modules(specs: "list[dict] | None", *, target: "str | None" = Non
             # pod-startup stall. The find_spec skip above catches the common case;
             # ``--no-deps`` makes the fallback install cheap and hang-proof when a
             # package's import name doesn't match its spec (so the skip misses).
+            cmd = _install_command(pkg, target, interpreter)
+            if cmd is None:
+                # Neither pip (uv venvs ship none — #1575) nor uv is available to
+                # perform the install; report cleanly rather than crash.
+                results.append({"name": name, "ok": False,
+                                "detail": "no pip or uv available to install"})
+                continue
             proc = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "--no-deps", "--target", target, pkg],
-                capture_output=True, text=True, timeout=timeout, env=sub_env,
+                cmd, capture_output=True, text=True, timeout=timeout, env=sub_env,
             )
         except subprocess.TimeoutExpired:
             results.append({"name": name, "ok": False, "detail": f"install timed out after {timeout:.0f}s"})
@@ -4365,8 +4471,6 @@ def _handle(method: str, params: dict) -> dict:
         return _data_sources_provider(params)
     if method == "analysis_viewers":
         return _analysis_viewers(params)
-    if method == "find_candidates":
-        return _find_candidates(params)
     if method == "install_modules":
         # Runtime provisioning: the workbench pushes the workspace's declared
         # module install specs so composites that reference them can register
@@ -4494,6 +4598,18 @@ def main(argv=None) -> int:
     parser.add_argument("--workspace", required=True)
     args = parser.parse_args(argv)
     _workspace = args.workspace
+
+    # This process IS the env worker: generator discovery reached from inside it
+    # (composites_full -> composite_lookup.composites_data) runs here, in-process,
+    # never through the pool -- which would launch a NESTED worker (and in a hosted
+    # pod, which has no backend plugin, could not launch one at all).
+    # Guarded like every other workbench import here: the worker must still start in an interpreter that cannot
+    # import vivarium_workbench.lib (or PyYAML); only composites_full needs the hook.
+    try:
+        from vivarium_workbench.lib import composite_lookup
+        composite_lookup.IN_WORKER_DISCOVER = _discover_composites
+    except ImportError:
+        pass
 
     # A workspace that does not exist is not a workspace. Without this the worker
     # starts happily and _list_generators() falls through to discover_generators()

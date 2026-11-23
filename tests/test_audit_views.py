@@ -2,7 +2,7 @@
 
 The FastAPI app import hits a pre-existing, unrelated
 ``process_bigraph.composite_spec`` ModuleNotFoundError in this environment, so
-the endpoint cannot be exercised via the ``dashboard_client`` fixture here. We
+the endpoint cannot be exercised via the ``inproc_client`` fixture here. We
 therefore test the library function directly (the route is a thin
 ``JSONResponse(build_audit(ws))`` passthrough, mirroring
 ``/api/investigation-graph``) and gate the route test behind an importability
@@ -28,7 +28,7 @@ def _has_study_audit() -> bool:
     specifics are gated on availability.
     """
     try:
-        import viva_superpowers.study_audit  # noqa: F401
+        import discovery_engine.study.audit  # noqa: F401
     except Exception:
         return False
     return True
@@ -104,7 +104,7 @@ def _audit_study_workspace(root: Path) -> Path:
     """A workspace whose study.yaml is readable by BOTH ``load_study_detail_spec``
     (which build_study_audit uses for the 404 existence check -- it parses via
     ``lib.investigations.load_spec``, which requires either a top-level
-    ``composite:`` or ``variants:``) AND ``viva_superpowers.study_audit`` (which
+    ``composite:`` or ``variants:``) AND ``discovery_engine.study.audit`` (which
     reads the file directly via ``study_io.load_yaml``, no such requirement).
     Deliberately NOT ``_make_workspace``'s ``conditions.baseline`` shape above --
     that shape has no top-level ``composite``/``variants`` and no
@@ -138,7 +138,7 @@ class TestBuildStudyAudit:
 
     def test_happy_path_computes_for_fixture_study(self, tmp_path):
         """The study exists, so this MUST get either a real per-study audit
-        block (when viva_superpowers.study_audit is installed, which it is in
+        block (when discovery_engine.study.audit is installed, which it is in
         this env) or an honest unavailable() -- never a raise, never a
         fabricated empty block."""
         ws = _audit_study_workspace(tmp_path / "ws")
@@ -165,7 +165,7 @@ class TestBuildStudyAudit:
         as rigor_views.build_study_rigor (spec §2 R2)."""
         ws = _audit_study_workspace(tmp_path / "ws")
 
-        import viva_superpowers.study_audit as _sa_mod
+        import discovery_engine.study.audit as _sa_mod
 
         def _boom(*args, **kwargs):
             raise RuntimeError("audit exploded")
@@ -182,7 +182,7 @@ class TestBuildStudyAudit:
         KeyError or fabricating an empty checks list."""
         ws = _audit_study_workspace(tmp_path / "ws")
 
-        import viva_superpowers.study_audit as _sa_mod
+        import discovery_engine.study.audit as _sa_mod
 
         class _EmptyReport:
             studies = []
@@ -214,9 +214,9 @@ def _app_imports() -> bool:
     reason="FastAPI app import hits the pre-existing process_bigraph.composite_spec "
     "ModuleNotFoundError (unrelated to this view); route covered by the lib test.",
 )
-def test_api_audit_route(dashboard_client, tmp_path):
+def test_api_audit_route(inproc_client, tmp_path):
     ws = _make_workspace(tmp_path / "ws")
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     r = client.get("/api/audit")
     assert r.status_code == 200
     body = r.json()
@@ -231,9 +231,9 @@ def test_api_audit_route(dashboard_client, tmp_path):
 class TestStudyAuditRoute:
     """GET /api/study-audit -- Fable G6 (mirrors /api/study-rigor)."""
 
-    def test_returns_payload_never_500(self, dashboard_client, tmp_path):
+    def test_returns_payload_never_500(self, inproc_client, tmp_path):
         ws = _audit_study_workspace(tmp_path / "ws")
-        client = dashboard_client(ws)
+        client = inproc_client(ws)
         r = client.get("/api/study-audit?study=s1")
         assert r.status_code == 200
         body = r.json()
@@ -244,16 +244,16 @@ class TestStudyAuditRoute:
         else:
             assert body.get("unavailable") is True
 
-    def test_missing_study_param_is_400(self, dashboard_client, tmp_path):
+    def test_missing_study_param_is_400(self, inproc_client, tmp_path):
         ws = _make_workspace(tmp_path / "ws")
-        client = dashboard_client(ws)
+        client = inproc_client(ws)
         r = client.get("/api/study-audit")
         assert r.status_code == 400
         assert r.json() == {"error": "missing ?study="}
 
-    def test_unknown_study_is_404(self, dashboard_client, tmp_path):
+    def test_unknown_study_is_404(self, inproc_client, tmp_path):
         ws = _make_workspace(tmp_path / "ws")
-        client = dashboard_client(ws)
+        client = inproc_client(ws)
         r = client.get("/api/study-audit?study=nope")
         assert r.status_code == 404
         assert r.json() == {"error": "study not found"}

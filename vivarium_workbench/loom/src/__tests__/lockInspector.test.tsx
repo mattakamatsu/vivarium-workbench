@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-//
 // A plain click on a canvas process LOCKS it: it selects (populates the
 // Inspector), pins its wiring (counts as pinned in the focus hint), marks the
 // card locked, and keeps the Inspector visible. Clicking empty canvas unlocks.
@@ -44,21 +43,22 @@ async function loadOntoWiringTab() {
   window.history.pushState({}, '', '?static=1');
   render(<App />);
   postCompositeLoad(ONE_PROCESS_STATE, { id: 'test.composites.lock', name: 'lock' });
-  fireEvent.click(screen.getByRole('button', { name: /^Explore$/i }));
   await canvas().findByText('p1');
 }
 
 describe('click-to-lock', () => {
   it('selects + populates the Inspector on a plain click', async () => {
     await loadOntoWiringTab();
-    // Before any click, the Inspector prompts for a selection.
-    expect(screen.getByText(/Click a node to inspect/i)).toBeTruthy();
+    // The Inspector dock panel starts collapsed (DockContainer defaultCollapsed),
+    // so its body isn't rendered and no process detail is on screen yet. The Ports
+    // section header is unique to the Inspector (the canvas card does not render
+    // it), so its absence proves the detail hasn't populated.
+    expect(screen.queryByText(/Ports \(1 in \/ 0 out\)/)).toBeNull();
 
     fireEvent.click(canvas().getByText('p1'));
 
-    // Inspector now shows the process detail. The Ports section header is unique
-    // to the Inspector (the canvas card does not render it), so it proves the
-    // Inspector populated with THIS process.
+    // A plain click reveals (inspectorReveal nonce) AND populates the Inspector
+    // with THIS process — p1 has 1 input port (a) and 0 outputs.
     expect(screen.getByText(/Ports \(1 in \/ 0 out\)/)).toBeTruthy();
     // The address (a rich-detail field) is present too.
     expect(screen.getAllByText('local:test').length).toBeGreaterThan(0);

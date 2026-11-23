@@ -5,7 +5,7 @@ Three real problems this closes:
   1. There was no UI (or API-level equivalent) path to set
      baseline[0].params — in particular n_generations/n_seeds — at all, once
      a study existed.
-  2. `_dispatchRemotePinned` (study-detail.js) silently defaulted an unset
+  2. `_dispatchRemotePinned` (now static/sms-launch.js) silently defaulted an unset
      n_generations/n_seeds to 1x1 (``params.n_generations || 1``) with zero
      warning — a real, expensive-to-discover correctness bug for a real AWS
      Batch dispatch.
@@ -17,9 +17,9 @@ Server-side behavior — the study-baseline-add/-remove round trip, the new
 required-field validation on ``/api/remote-run-submit``, and (via a tiny
 local stand-in for the genuinely-external sms-api network boundary) the
 exact values reaching the outbound dispatch call — is exercised through the
-real ``dashboard_client`` fixture: a real FastAPI server subprocess against a
+real ``inproc_client`` fixture: a real FastAPI server subprocess against a
 real workspace on disk, per this project's own testing convention (see
-tests/conftest.py's ``dashboard_client`` and test_study_runs.py's
+tests/conftest.py's ``inproc_client`` and test_study_runs.py's
 ``_over_real_http``-suffixed tests, which this file's naming mirrors).
 Nothing here mocks study_baseline_add/study_baseline_remove or
 remote_run_submit itself — the only thing ever faked is the literal outbound
@@ -33,6 +33,9 @@ repo (vanilla JS, no bundler — see CLAUDE.md's "no separate build step").
 Those are covered as source-level assertions instead, matching this repo's
 own established convention for testing static JS (test_remote_run_panel.py /
 test_compose_unification.py).
+
+A ``/api/remote-run-submit`` that carries a ``simulator_id`` goes to the SMS plugin's backend, so its three tests are
+marked ``plugin`` (docs/backend-adapters.md step P3, K2a); the baseline round trip and the JS source checks are core.
 """
 from __future__ import annotations
 
@@ -74,12 +77,12 @@ def _make_ws(tmp_path: Path, *, ws_name: str, params: dict | None = None) -> Pat
 # ---------------------------------------------------------------------------
 
 
-def test_edited_baseline_param_survives_save_and_reload_over_real_http(tmp_path, dashboard_client):
+def test_edited_baseline_param_survives_save_and_reload_over_real_http(tmp_path, inproc_client):
     ws = _make_ws(
         tmp_path, ws_name="param-edit-ws",
         params={"n_generations": 1, "n_seeds": 1, "temperature": 37},
     )
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
 
     # Mirrors _saveModelParams exactly: merge the edited field into a COPY of
     # the CURRENT full params (never a bare single-field payload — that would
@@ -110,14 +113,15 @@ def test_edited_baseline_param_survives_save_and_reload_over_real_http(tmp_path,
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.plugin
 def test_remote_run_submit_blocks_with_clear_error_when_unset_over_real_http(
-    tmp_path, dashboard_client, monkeypatch
+    tmp_path, inproc_client, monkeypatch
 ):
     monkeypatch.setenv("VIVARIUM_WORKBENCH_REMOTE_PINNED", "1")
     monkeypatch.setenv(
         "VIVARIUM_WORKBENCH_REMOTE_REPO_URL", "https://github.com/vivarium-collective/v2ecoli")
     ws = _make_ws(tmp_path, ws_name="blocked-dispatch-ws")
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
 
     res = client.post("/api/remote-run-submit", json={"study": "demo", "simulator_id": 66})
     assert res.status_code == 400, res.text
@@ -135,7 +139,7 @@ def test_remote_run_submit_blocks_with_clear_error_when_unset_over_real_http(
 #    genuinely external network service (identical in kind to "AWS Batch"
 #    itself) — this project's own existing tests already fake exactly this
 #    boundary (test_remote_run_views_lib.py's _FakeThinClient). Because
-#    dashboard_client spawns a real subprocess, that in-process fake can't
+#    inproc_client spawns a real subprocess, that in-process fake can't
 #    cross the process boundary, so this stands up a tiny real local HTTP
 #    server (stdlib only) speaking sms-api's actual wire shape and points
 #    VIVA_API_BASE at it — a real end-to-end HTTP round trip proving the
@@ -186,8 +190,9 @@ def fake_sms_api():
         thread.join(timeout=5)
 
 
+@pytest.mark.plugin
 def test_remote_run_submit_forwards_correct_values_over_real_http(
-    tmp_path, dashboard_client, monkeypatch, fake_sms_api
+    tmp_path, inproc_client, monkeypatch, fake_sms_api
 ):
     base_url, handler = fake_sms_api
     monkeypatch.setenv("VIVARIUM_WORKBENCH_REMOTE_PINNED", "1")
@@ -195,7 +200,7 @@ def test_remote_run_submit_forwards_correct_values_over_real_http(
         "VIVARIUM_WORKBENCH_REMOTE_REPO_URL", "https://github.com/vivarium-collective/v2ecoli")
     monkeypatch.setenv("VIVA_API_BASE", base_url)
     ws = _make_ws(tmp_path, ws_name="dispatch-values-ws")
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
 
     res = client.post("/api/remote-run-submit", json={
         "study": "demo", "simulator_id": 66, "num_generations": 7, "num_seeds": 3,
@@ -215,8 +220,9 @@ def test_remote_run_submit_forwards_correct_values_over_real_http(
     assert "simulation_config_filename" not in query
 
 
+@pytest.mark.plugin
 def test_remote_run_submit_forwards_config_filename_over_real_http(
-    tmp_path, dashboard_client, monkeypatch, fake_sms_api
+    tmp_path, inproc_client, monkeypatch, fake_sms_api
 ):
     """Real regression test for the config_filename gap: sms-api's own
     default (api_simulation_default.json) only exists in the public
@@ -234,7 +240,7 @@ def test_remote_run_submit_forwards_config_filename_over_real_http(
         "VIVARIUM_WORKBENCH_REMOTE_REPO_URL", "https://github.com/vivarium-collective/v2ecoli")
     monkeypatch.setenv("VIVA_API_BASE", base_url)
     ws = _make_ws(tmp_path, ws_name="config-filename-ws")
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
 
     res = client.post("/api/remote-run-submit", json={
         "study": "demo", "simulator_id": 66, "num_generations": 7, "num_seeds": 3,
@@ -258,6 +264,11 @@ def _js_text() -> str:
     return (Path(vivarium_workbench.__file__).parent / "static" / "study-detail.js").read_text(encoding="utf-8")
 
 
+def _sms_launch_text() -> str:
+    """The quarantined SMS launch UI (moved out of study-detail.js)."""
+    return (Path(vivarium_workbench.__file__).parent / "static" / "sms-launch.js").read_text(encoding="utf-8")
+
+
 def _dispatch_remote_composite_block(js: str) -> str:
     i = js.index("function _dispatchRemoteComposite()")
     j = js.index("window._dispatchRemoteComposite = _dispatchRemoteComposite;", i)
@@ -270,14 +281,14 @@ def test_dispatch_remote_composite_reads_and_forwards_config_filename():
     convention for testing static JS with no bundler/test runner (see module
     docstring). Confirms the advanced panel's new field is actually wired
     into the request, not just present as inert markup."""
-    block = _dispatch_remote_composite_block(_js_text())
+    block = _dispatch_remote_composite_block(_sms_launch_text())
     assert "cp-config-filename" in block
     assert "config_filename: configFilename" in block
 
 
 def _dispatch_remote_pinned_block(js: str) -> str:
     i = js.index("function _dispatchRemotePinned(cfg)")
-    j = js.index("window._dispatchCurrentSpecBaseline = _dispatchCurrentSpecBaseline;", i)
+    j = js.index("function _compositePanelEl()", i)
     return js[i:j]
 
 
@@ -288,14 +299,14 @@ def _model_config_block(js: str) -> str:
 
 
 def test_dispatch_remote_pinned_has_no_silent_default_fallback():
-    block = _dispatch_remote_pinned_block(_js_text())
+    block = _dispatch_remote_pinned_block(_sms_launch_text())
     assert "|| 1" not in block
     assert "params.n_generations || 1" not in block
     assert "params.n_seeds || 1" not in block
 
 
 def test_dispatch_remote_pinned_blocks_when_generations_or_seeds_unset():
-    block = _dispatch_remote_pinned_block(_js_text())
+    block = _dispatch_remote_pinned_block(_sms_launch_text())
     assert "if (!numGenerations) missing.push('n_generations');" in block
     assert "if (!numSeeds) missing.push('n_seeds');" in block
     # Blocks BEFORE the confirm()/POST — never asks the user to confirm a
@@ -309,7 +320,7 @@ def test_dispatch_remote_pinned_blocks_when_generations_or_seeds_unset():
 
 
 def test_dispatch_remote_pinned_confirm_shows_resolved_generations_and_seeds():
-    block = _dispatch_remote_pinned_block(_js_text())
+    block = _dispatch_remote_pinned_block(_sms_launch_text())
     i_msg = block.index("var msg =")
     i_confirm = block.index("_confirmModal(msg)")
     msg_block = block[i_msg:i_confirm]
@@ -325,7 +336,7 @@ def test_dispatch_remote_pinned_refetches_fresh_study_state_before_reading_param
     params from memory even though study.yaml on disk was already correct).
     _dispatchRemotePinned must re-fetch via DataSource.loadStudy before
     reading baseline[0].params."""
-    block = _dispatch_remote_pinned_block(_js_text())
+    block = _dispatch_remote_pinned_block(_sms_launch_text())
     assert "window.DataSource.loadStudy(slug)" in block
     i_fetch = block.index("loadStudy(slug)")
     i_read = block.index("baseline[0] && baseline[0].params")
@@ -356,9 +367,11 @@ def test_save_model_params_merges_edited_fields_into_a_copy_of_current_params():
     fn = js[i:j]
     assert "Object.assign({}, overrides || {})" in fn
     assert "if (input.dataset.edited !== '1') return;" in fn
-    assert "/api/study-baseline-add" in fn
-    assert "/api/study-baseline-remove" in fn
-    assert fn.index("/api/study-baseline-add") < fn.index("/api/study-baseline-remove")
+    # Saves the merged params by repointing the baseline in place via the
+    # atomic /api/study-baseline-set (preserves the entry name) — not the old
+    # remove-then-add pair, which failed on single-entry studies.
+    assert "/api/study-baseline-set" in fn
+    assert "/api/study-baseline-remove" not in fn
 
 
 def test_model_config_load_passes_baseline_name_only_when_composite_input_exists():

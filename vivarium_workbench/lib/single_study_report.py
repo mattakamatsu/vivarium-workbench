@@ -276,7 +276,7 @@ def _preregistration_status(spec: dict) -> dict | None:
     ``study_verdict.preregistration_status``. Returns None when pbg-superpowers
     (or the function) isn't importable so the chip simply doesn't render."""
     try:
-        from viva_superpowers.study_verdict import preregistration_status
+        from discovery_engine.study.verdict import preregistration_status
     except Exception:
         return None
     try:
@@ -671,7 +671,7 @@ def _render_controls_and_falsifiability(spec: dict) -> str:
 def _render_rigor(study_spec: dict, *, skeptic: bool = False) -> str:
     """Evidence & rigor scorecard section — deterministic skeptic-feedback
     (replication, negative controls, alternative hypotheses, claim discipline,
-    falsifiability, engineered-vs-emergent) computed by viva_superpowers.rigor.
+    falsifiability, engineered-vs-emergent) computed by discovery_engine.reporting.rigor.
 
     Returns '' if pbg-superpowers isn't importable, so the report degrades
     gracefully.
@@ -682,7 +682,7 @@ def _render_rigor(study_spec: dict, *, skeptic: bool = False) -> str:
     renders it as its own ordered section immediately below.
     """
     try:
-        from viva_superpowers.rigor import study_rigor
+        from discovery_engine.reporting.rigor import study_rigor
     except Exception:
         return ""
     sc = study_rigor(study_spec)
@@ -748,13 +748,13 @@ _WEIGHT_CHIP_COLORS = {
 
 
 def _finding_weight(spec: dict, finding: dict) -> dict | None:
-    """W8 — per-finding evidential weight via viva_superpowers.rigor.
+    """W8 — per-finding evidential weight via discovery_engine.reporting.rigor.
 
     Defensive: returns None when pbg-superpowers (or the new function) isn't
     importable, so the chip simply doesn't render and the report degrades.
     """
     try:
-        from viva_superpowers.rigor import finding_evidential_weight
+        from discovery_engine.reporting.rigor import finding_evidential_weight
     except Exception:
         return None
     try:
@@ -885,7 +885,7 @@ def _lifecycle_floor(spec: dict, finding: dict) -> str | None:
     Returns None when pbg-superpowers (or the function) isn't importable, so the
     chip falls back to the authored value (or nothing)."""
     try:
-        from viva_superpowers.study_verdict import lifecycle_floor
+        from discovery_engine.study.verdict import lifecycle_floor
     except Exception:
         return None
     try:
@@ -1012,6 +1012,15 @@ def _provenance_info(ws_root: Optional[Path]) -> dict:
             )
             if r.returncode == 0 and r.stdout.strip():
                 info["workspace_commit"] = r.stdout.strip()
+            # Dirty-tree flag: `--porcelain` lists modified-tracked AND untracked
+            # paths, so an uncommitted study makes this True — the commit above
+            # does not fully capture the rendered state (issue #1618, bug 10).
+            d = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=str(ws_root), capture_output=True, text=True, timeout=10,
+            )
+            if d.returncode == 0:
+                info["workspace_dirty"] = bool(d.stdout.strip())
         except Exception:
             pass
     try:
@@ -1053,9 +1062,19 @@ def _render_provenance(info: dict) -> str:
         )
 
     commit = info.get("workspace_commit")
-    rows.append(_row("Workspace commit",
-                     f'<code>{_h(commit)}</code>' if commit
-                     else '<span style="color:var(--text-muted, #94a3b8)">unavailable (not a git checkout)</span>'))
+    if commit:
+        commit_html = f'<code>{_h(commit)}</code>'
+        # An uncommitted tree means this commit doesn't fully capture the state
+        # the report was rendered from (issue #1618, bug 10).
+        if info.get("workspace_dirty"):
+            commit_html += (
+                ' <span style="color:#b45309;font-weight:600;font-size:0.9em" '
+                'title="uncommitted changes present — this commit does not fully '
+                'capture the rendered state">+ uncommitted changes</span>'
+            )
+    else:
+        commit_html = '<span style="color:var(--text-muted, #94a3b8)">unavailable (not a git checkout)</span>'
+    rows.append(_row("Workspace commit", commit_html))
     plat = info.get("platform")
     py = info.get("python")
     plat_bits = " · ".join(_h(x) for x in (plat, f"Python {py}" if py else None) if x)

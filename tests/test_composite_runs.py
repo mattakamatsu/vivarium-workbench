@@ -351,6 +351,65 @@ def test_flat_and_nested_builders_record_same_keys():
         "stores": {"x": ["stores", "x"], "y": ["stores", "y"]}}
 
 
+def test_declared_emitter_skips_agents0_mirror_without_agents_map():
+    """#1473: collect_emit_paths_from_spec unconditionally adds an ``agents/0/``
+    mirror of every declared path (so v2ecoli single-cell composites, which
+    scope every store under ``agents/0/``, capture their biology). For a
+    composite that has NO ``agents`` store that mirror resolves nowhere and
+    gets wired as an empty ``{"agents": {"0": {...}}}`` into every
+    history.state row. The declared-emitter builder must drop the mirror when
+    the state has no real ``agents`` map."""
+    from vivarium_workbench.lib.composite_runs import (
+        inject_emitter_for_declared_paths,
+    )
+
+    state = {"vitals": {"mean_arterial_pressure_mmHg": 80.0}, "global_time": 0.0}
+    declared = ["vitals/mean_arterial_pressure_mmHg",
+                "agents/0/vitals/mean_arterial_pressure_mmHg"]
+    em = inject_emitter_for_declared_paths(state, declared)["user_emitter"]
+    emit = em["config"]["emit"]
+    inputs = em["inputs"]
+    assert "agents" not in emit
+    assert "agents" not in inputs
+    # the real (literal) path is still wired
+    assert "vitals" in emit and "vitals" in inputs
+
+
+def test_declared_emitter_keeps_agents0_mirror_when_composite_has_agents():
+    """The legitimate v2ecoli single-cell case: when the state DOES carry an
+    ``agents`` map the agent-scoped path is the one that actually holds data,
+    so it must stay wired (the #1473 guard must not break this)."""
+    from vivarium_workbench.lib.composite_runs import (
+        inject_emitter_for_declared_paths,
+    )
+
+    state = {"agents": {"0": {"vitals": {"mean_arterial_pressure_mmHg": 80.0}}},
+             "global_time": 0.0}
+    declared = ["vitals/mean_arterial_pressure_mmHg",
+                "agents/0/vitals/mean_arterial_pressure_mmHg"]
+    em = inject_emitter_for_declared_paths(state, declared)["user_emitter"]
+    emit = em["config"]["emit"]
+    inputs = em["inputs"]
+    assert "agents" in emit and "0" in emit["agents"]
+    assert "agents" in inputs and "0" in inputs["agents"]
+
+
+def test_declared_emitter_keeps_standalone_agent_path_with_no_literal_sibling():
+    """The #1473 guard must only drop a spurious MIRROR (an ``agents/0/p``
+    duplicate of a literal ``p`` that is also declared). A standalone
+    ``agents/0/...`` path with no literal sibling — e.g. an ``agents`` map
+    created at run time by a process output — must stay wired even though the
+    spec-time state has no ``agents`` store."""
+    from vivarium_workbench.lib.composite_runs import (
+        inject_emitter_for_declared_paths,
+    )
+
+    state = {"inoculate": {"_type": "process", "address": "local:Inoculate"}}
+    em = inject_emitter_for_declared_paths(state, ["agents/0"])["user_emitter"]
+    assert "agents" in em["config"]["emit"]
+    assert "0" in em["config"]["emit"]["agents"]
+
+
 # -- all_store_paths ---------------------------------------------------------
 
 def test_all_store_paths_returns_store_keys_skipping_steps_and_processes():
@@ -607,3 +666,33 @@ def test_delete_run_removes_row(tmp_path):
     assert delete_run(conn, run_id="s__1__a") is True
     assert query_run_meta(conn, run_id="s__1__a") is None
     assert delete_run(conn, run_id="nope") is False
+
+
+def test_collect_emit_paths_resolves_derived_measure_to_source(monkeypatch):
+    """A derived-scalar measure emits its SOURCE observable, not the (un-produced)
+    derived name — so the run captures what the gate's evaluator reads."""
+    import discovery_engine.study.evaluator as SE
+    monkeypatch.setattr(
+        SE, "required_observables_for_measure",
+        lambda m, ws: ({"enrichment_factor"} if (m or {}).get("path") == "log10_enrichment"
+                       else ({(m or {}).get("path")} if (m or {}).get("path") else set())),
+        raising=False,
+    )
+    spec = {"behavior_tests": [{"measure": {"kind": "derived", "path": "log10_enrichment"}}]}
+    paths = collect_emit_paths_from_spec(spec)
+    assert "enrichment_factor" in paths          # the real observable the run must emit
+    assert "log10_enrichment" not in paths        # not the un-produced derived name
+    assert "agents/0/enrichment_factor" in paths  # per-agent variant still added
+
+
+def test_collect_emit_paths_tolerates_string_measure():
+    """A schema-valid STRING behavior_tests[].measure must not crash emit-path
+    collection (regression: 'str' object has no attribute 'get' → 500 on
+    study-run-baseline). String measures carry no path and contribute nothing;
+    dict measures with a path still contribute."""
+    from vivarium_workbench.lib.composite_runs import collect_emit_paths_from_spec
+    assert collect_emit_paths_from_spec(
+        {"behavior_tests": [{"name": "t", "measure": "a prose metric description"}]}) == []
+    out = collect_emit_paths_from_spec(
+        {"behavior_tests": [{"name": "t", "measure": {"path": "species.glucose"}}]})
+    assert "species/glucose" in out

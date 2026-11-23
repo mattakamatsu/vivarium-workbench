@@ -1,7 +1,7 @@
 """Tests for lib.workspace_deps_views builders + server shim parity.
 
 Covers:
-  - build_source_builds()    : GET /api/source/builds
+  - build_source_builds()    : GET /api/source/builds (now vivarium_workbench_sms.source_build_views, step P2 Builds B3)
   - build_workspaces()       : GET /api/workspaces
   - build_system_deps_check(): GET /api/system-deps-check?name=<module>
 
@@ -26,40 +26,43 @@ import yaml
 
 
 class TestBuildSourceBuilds:
-    """build_source_builds() — env-based, no ws_root."""
+    """source_build_views.build_source_builds() (moved from workspace_deps_views, step P2 Builds B3) — env-based."""
+
+    #: The SMS plugin's view (step P3, K2c).
+    pytestmark = pytest.mark.plugin
 
     def test_happy_path(self, monkeypatch):
         """When sms-api returns simulators, builds list is populated."""
-        from vivarium_workbench.lib import workspace_deps_views as wdv
+        from vivarium_workbench_sms import source_build_views as sbv
 
         canned = {"builds": [
             {"simulator_id": 1, "repo": "v2ecoli", "commit": "abc123",
              "branch": "main", "label": "v2ecoli @ abc123 (build #1)"},
         ], "error": None}
         monkeypatch.setattr(
-            "vivarium_workbench.lib.remote_build_source.list_build_sources",
+            "vivarium_workbench_sms.remote_build_source.list_build_sources",
             lambda client: canned,
         )
-        result = wdv.build_source_builds()
+        result = sbv.build_source_builds()
         assert result == canned
         assert isinstance(result["builds"], list)
         assert result["error"] is None
 
     def test_sms_api_down_returns_empty_with_error(self, monkeypatch):
         """When sms-api is unreachable, builds is [] and error has a reason."""
-        from vivarium_workbench.lib import workspace_deps_views as wdv
+        from vivarium_workbench_sms import source_build_views as sbv
 
         monkeypatch.setattr(
-            "vivarium_workbench.lib.remote_build_source.list_build_sources",
+            "vivarium_workbench_sms.remote_build_source.list_build_sources",
             lambda client: {"builds": [], "error": "connection refused"},
         )
-        result = wdv.build_source_builds()
+        result = sbv.build_source_builds()
         assert result["builds"] == []
         assert result["error"] == "connection refused"
 
     def test_uses_sms_api_base_env(self, monkeypatch):
         """The SMS_API_BASE env var is forwarded to the SmsApiClient."""
-        from vivarium_workbench.lib import workspace_deps_views as wdv
+        from vivarium_workbench_sms import source_build_views as sbv
 
         seen_base: list[str] = []
 
@@ -73,14 +76,14 @@ class TestBuildSourceBuilds:
         monkeypatch.delenv("VIVA_API_BASE", raising=False)
         monkeypatch.setenv("SMS_API_BASE", "http://myproxy:9090")
         monkeypatch.setattr(
-            "vivarium_workbench.lib.sms_api_client.SmsApiClient",
+            "vivarium_workbench_sms.sms_api_client.SmsApiClient",
             _FakeClient,
         )
         monkeypatch.setattr(
-            "vivarium_workbench.lib.remote_build_source.list_build_sources",
+            "vivarium_workbench_sms.remote_build_source.list_build_sources",
             lambda client: {"builds": [], "error": None},
         )
-        wdv.build_source_builds()
+        sbv.build_source_builds()
         assert seen_base == ["http://myproxy:9090"]
 
 
@@ -117,11 +120,11 @@ class TestBuildWorkspaces:
 
         ws = self._make_ws(tmp_path, "test-ws")
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.list_workspaces",
+            "discovery_engine.integration.workspace_catalog.list_workspaces",
             lambda: [],
         )
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.find_entry",
+            "discovery_engine.integration.workspace_catalog.find_entry",
             lambda path: None,
         )
         result = wdv.build_workspaces(ws)
@@ -142,11 +145,11 @@ class TestBuildWorkspaces:
             raise RuntimeError("catalog exploded")
 
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.list_workspaces",
+            "discovery_engine.integration.workspace_catalog.list_workspaces",
             _raise,
         )
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.find_entry",
+            "discovery_engine.integration.workspace_catalog.find_entry",
             lambda path: None,
         )
         result = wdv.build_workspaces(ws)
@@ -167,7 +170,7 @@ class TestBuildWorkspaces:
 
         other_path = str(other.resolve())
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.list_workspaces",
+            "discovery_engine.integration.workspace_catalog.list_workspaces",
             lambda: [{"name": "other-ws", "path": other_path}],
         )
         alive_pid = os.getpid()  # current process is always alive
@@ -178,7 +181,7 @@ class TestBuildWorkspaces:
             return None
 
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.find_entry",
+            "discovery_engine.integration.workspace_catalog.find_entry",
             _find_entry,
         )
         result = wdv.build_workspaces(ws)
@@ -205,11 +208,11 @@ class TestBuildWorkspaces:
         dead_pid = proc.pid
 
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.list_workspaces",
+            "discovery_engine.integration.workspace_catalog.list_workspaces",
             lambda: [{"name": "stale-ws", "path": other_path}],
         )
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.find_entry",
+            "discovery_engine.integration.workspace_catalog.find_entry",
             lambda path: {"pid": dead_pid, "url": "http://127.0.0.1:9999"}
             if path == other_path else None,
         )
@@ -226,11 +229,11 @@ class TestBuildWorkspaces:
         ghost_path = str(tmp_path / "ghost" / "workspace")
 
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.list_workspaces",
+            "discovery_engine.integration.workspace_catalog.list_workspaces",
             lambda: [{"name": "ghost", "path": ghost_path}],
         )
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.find_entry",
+            "discovery_engine.integration.workspace_catalog.find_entry",
             lambda path: None,
         )
         result = wdv.build_workspaces(ws)
@@ -252,14 +255,14 @@ class TestBuildWorkspaces:
         ghost_path = str(tmp_path / "ghost-ws")  # does not exist
 
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.list_workspaces",
+            "discovery_engine.integration.workspace_catalog.list_workspaces",
             lambda: [
                 {"name": "stopped-ws", "path": stopped_path},
                 {"name": "ghost-ws", "path": ghost_path},
             ],
         )
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.find_entry",
+            "discovery_engine.integration.workspace_catalog.find_entry",
             lambda path: None,
         )
         result = wdv.build_workspaces(ws)
@@ -288,14 +291,14 @@ class TestBuildWorkspaces:
             "https://github.com/vivarium-collective/v2ecoli.git",
         )
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.list_workspaces",
+            "discovery_engine.integration.workspace_catalog.list_workspaces",
             lambda: [
                 {"name": "v2ecoli", "path": str(fork.resolve())},
                 {"name": "v2ecoli", "path": str(upstream.resolve())},
             ],
         )
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.find_entry",
+            "discovery_engine.integration.workspace_catalog.find_entry",
             lambda path: None,
         )
         result = wdv.build_workspaces(ws)
@@ -319,11 +322,11 @@ class TestBuildWorkspaces:
 
         ws = self._make_ws(tmp_path, "plain-ws")
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.list_workspaces",
+            "discovery_engine.integration.workspace_catalog.list_workspaces",
             lambda: [],
         )
         monkeypatch.setattr(
-            "viva_superpowers.workspace_catalog.find_entry",
+            "discovery_engine.integration.workspace_catalog.find_entry",
             lambda path: None,
         )
         result = wdv.build_workspaces(ws)

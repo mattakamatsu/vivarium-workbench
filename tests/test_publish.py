@@ -483,26 +483,30 @@ def test_snapshot_css_bundled_in_home_shell(tmp_workspace, tmp_path):
 
 
 def test_walkthrough_composite_popout_is_snapshot_aware():
-    """The report's "What we ran" composite pop-out (_loomStaticPopout) must, in
-    snapshot mode, target the STATIC composite-state file under the configured
-    base path — /api/composite-state/<id>.json prefixed by basePath — not the
-    live query form (/api/composite-state?ref=<id>) at the bare origin, which
-    404s on a GitHub Pages project subpath. It must also suppress the pop-out
-    link for a composite known to be non-navigable (has_wiring === false).
-    Regression: the pop-out opened <origin>/bigraph-loom/... with no base path
-    and the live ?ref= query, so every composite link 404'd in the read-only
-    dashboard.
+    """In snapshot (read-only) mode the composite-state lookup must target the
+    STATIC baked file — <base>/api/composite-state/<id>.json via DataSource.apiUrl
+    — not the live query form (/api/composite-state?ref=<id>) at the bare origin,
+    which 404s on a GitHub Pages project subpath. Live mode keeps the ?ref= query.
+
+    The composite-state URL logic was extracted out of walkthrough.js into
+    composite-card.js (`_compositeBuildStateUrl`); the base-path handling moved
+    from cfg.basePath/cfg.mode to the `snapshot` body class + DataSource.apiUrl,
+    and the old has_wiring pop-out suppression was dropped in the loom refactor.
+    This test follows the behavior to its new home rather than the old strings.
     """
-    text = (STATIC_DIR / "walkthrough.js").read_text()
+    text = (STATIC_DIR / "composite-card.js").read_text()
     # Snapshot branch builds the static .json state path...
-    assert "'/api/composite-state/' + encodeURIComponent(composite) + '.json'" in text, \
-        "loom pop-out missing snapshot static composite-state path"
-    # ...and prefixes both state + loom URLs with the configured base path.
-    assert "cfg.basePath" in text and "cfg.mode === 'snapshot'" in text, \
-        "loom pop-out not snapshot/basePath aware"
-    # Non-navigable composites render plain text instead of a broken pop-out.
-    assert "known.has_wiring === false" in text, \
-        "composite cell does not suppress pop-out for non-navigable composites"
+    assert "'/api/composite-state/' + encodeURIComponent(id) + '.json'" in text, \
+        "composite-state lookup missing snapshot static .json path"
+    # ...gated on read-only snapshot mode (the body class), not the live query there.
+    assert "classList.contains('snapshot')" in text, \
+        "composite-state lookup not gated on snapshot mode"
+    # Live mode still uses the ?ref= query form.
+    assert "'/api/composite-state?ref=' + encodeURIComponent(id)" in text, \
+        "live composite-state lookup missing ?ref= query form"
+    # Base path resolves through DataSource.apiUrl (the GitHub Pages subpath).
+    assert "DataSource.apiUrl" in text, \
+        "composite-state URL not routed through DataSource.apiUrl for base path"
 
 
 def test_walkthrough_has_snapshot_body_class_and_switchpage_gating():
@@ -837,19 +841,22 @@ def test_stage_report_cards_copies_and_prefixes(tmp_path):
 # Analyses-tab saved-visualizations export (parsimony 3D gallery)
 # ---------------------------------------------------------------------------
 
-def _pbg_parsimony_available() -> bool:
-    import importlib.util
-    try:
-        return importlib.util.find_spec("pbg_parsimony") is not None
-    except Exception:
-        return False
+def _viewer_bundle_available() -> bool:
+    # The generic contributed-viewer bundle (viva_parsimony ships viewer/).
+    from vivarium_workbench.lib.saved_visualizations import contributed_viewer_bundle_dir
+    return contributed_viewer_bundle_dir("viva_parsimony") is not None
 
 
 @pytest.fixture
 def ws_with_saved_pack(tmp_workspace):
-    """Add a stub study with a saved parsimony 3D pack (+ meta + meshes) to the
-    shared workspace. The pack's mesh LOD urls are workspace-rooted-relative
-    (as pbg-parsimony writes them)."""
+    """Add a stub study with a saved 3D pack (+ meta + meshes) to the shared
+    workspace, and declare the local viewer bundle (ui.viz_viewer_bundle) so the
+    publish bakes it in. The pack's mesh LOD urls are workspace-rooted-relative
+    (as the packer writes them)."""
+    wy = tmp_workspace / "workspace.yaml"
+    cfg = yaml.safe_load(wy.read_text()) if wy.exists() else {}
+    cfg.setdefault("ui", {})["viz_viewer_bundle"] = "viva_parsimony"
+    wy.write_text(yaml.safe_dump(cfg))
     sd = tmp_workspace / "studies" / "x" / "viz" / "3d"
     sd.mkdir(parents=True)
     # A stub study.yaml (no variants/composite) — exists only to host viz assets.
@@ -877,11 +884,11 @@ def ws_with_saved_pack(tmp_workspace):
     return tmp_workspace
 
 
-@pytest.mark.skipif(not _pbg_parsimony_available(),
-                    reason="pbg_parsimony not installed")
+@pytest.mark.skipif(not _viewer_bundle_available(),
+                    reason="viva_parsimony viewer bundle not installed")
 def test_build_bundle_exports_saved_visualizations(ws_with_saved_pack, tmp_path):
     """build_bundle with a base path writes the saved-visualizations API JSON,
-    copies the parsimony viewer assets, copies the pack + meta + meshes
+    bakes the declared contributed-viewer bundle, copies the pack + meta + meshes
     preserving the studies/<name>/viz/3d path, and rewrites the copied pack's
     mesh urls to be base-path-prefixed (so the viewer's resolveMeshUrl, which
     prepends '/', resolves them under the hosting base path)."""
@@ -892,17 +899,18 @@ def test_build_bundle_exports_saved_visualizations(ws_with_saved_pack, tmp_path)
 
     # api/saved-visualizations.json lists the stub study's pack.
     sv = json.loads((out / "api" / "saved-visualizations.json").read_text())
-    assert sv["parsimony_available"] is True
     saved = sv["saved"]
     assert any(e["study"] == "x" for e in saved)
     entry = next(e for e in saved if e["study"] == "x")
     # pack_url/meta_url stay workspace-rooted-absolute; the frontend prefixes base.
     assert entry["pack_url"] == "/studies/x/viz/3d/scene.pack.json"
     assert entry["meta_url"] == "/studies/x/viz/3d/scene.meta.json"
+    # the declared viewer bundle package is carried on the entry
+    assert entry["viewer_bundle_package"] == "viva_parsimony"
 
-    # Parsimony viewer assets copied.
-    assert (out / "parsimony-viewer" / "index.html").is_file()
-    assert (out / "parsimony-viewer" / "viewer.js").is_file()
+    # Contributed viewer bundle baked in generically (no parsimony-named path).
+    assert (out / "contributed-viewer" / "viva_parsimony" / "index.html").is_file()
+    assert (out / "contributed-viewer" / "viva_parsimony" / "viewer.js").is_file()
 
     # Pack + meta + meshes copied preserving the studies/<name>/viz/3d path.
     dst_pack = out / "studies" / "x" / "viz" / "3d" / "scene.pack.json"
@@ -919,8 +927,8 @@ def test_build_bundle_exports_saved_visualizations(ws_with_saved_pack, tmp_path)
     assert not lods[0]["url"].startswith("/")
 
 
-@pytest.mark.skipif(not _pbg_parsimony_available(),
-                    reason="pbg_parsimony not installed")
+@pytest.mark.skipif(not _viewer_bundle_available(),
+                    reason="viva_parsimony viewer bundle not installed")
 def test_build_bundle_saved_viz_root_hosting(ws_with_saved_pack, tmp_path):
     """With an empty base path (root hosting) the copied pack's mesh urls stay
     workspace-rooted-relative (resolveMeshUrl → /studies/...obj at the root)."""
@@ -1118,3 +1126,117 @@ def test_build_bundle_bakes_argument_overlay(tmp_workspace, tmp_path):
     # the stable shape the frontend reads (content depends on the derivation layer)
     assert {"investigation", "claims", "edges", "narrative", "gaps", "gates",
             "decisions", "available"} <= set(body)
+
+
+def test_build_bundle_stages_native_gallery_only_figures(
+    tmp_workspace, tmp_path, monkeypatch
+):
+    """Regression: an investigation whose figures come ONLY from the native
+    gallery (committed viz/*.html, run viz.json HTML) must still get its figures
+    STAGED in the published bundle — as the extracted browsable gallery, so the
+    card's `↓ figures` / "Open in browser" works offline.
+
+    `build_figures_zip` pulls from more sources than `build_investigation_figures`
+    (which sees only declared study.visualizations[] image files). Gating the
+    staging on the declared view (n_composites / files) wrongly skipped
+    investigations like eukaryogenesis / multicellularity, whose figures are all
+    native-gallery HTML. The real gate is `if blob`.
+
+    De-dup (vs. the old behavior): the pre-built figures.zip is NOT also stored
+    in the bundle — the figure files are staged once (extracted gallery) plus a
+    files.json manifest, and the snapshot download is rebuilt client-side.
+    """
+    import io
+    import json
+    import zipfile
+
+    from vivarium_workbench import publish
+    from vivarium_workbench.lib import investigation_figures as figs
+
+    # A REAL gallery zip (index.html + one figure file): the publish extracts it.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("index.html", "<html>gallery</html>")
+        z.writestr("fig-1/panel.png", b"\x89PNG\r\n\x1a\n native-gallery")
+    gallery_zip = buf.getvalue()
+
+    # The declared-only collector sees nothing (no declared image files, no
+    # composite-level figures) — exactly the native-gallery-only case.
+    monkeypatch.setattr(
+        figs, "build_investigation_figures",
+        lambda ws, inv: {"files": [], "n_composites": 0},
+    )
+    # But the zip builder produces a real archive from the native gallery.
+    monkeypatch.setattr(figs, "build_figures_zip", lambda ws, inv: gallery_zip)
+
+    out = tmp_path / "bundle"
+    publish.build_bundle(tmp_workspace, out)
+
+    fig_dir = out / "figures" / "main-inv"
+    assert (fig_dir / "index.html").is_file(), "gallery index.html must be staged"
+    assert (fig_dir / "fig-1" / "panel.png").is_file(), "figure files must be extracted"
+    assert not (fig_dir / "figures.zip").exists(), (
+        "the pre-built figures.zip must NOT be duplicated in the bundle "
+        "(de-dup: the download is rebuilt client-side from files.json)"
+    )
+    manifest = json.loads((fig_dir / "files.json").read_text())
+    assert "fig-1/panel.png" in manifest
+    assert "index.html" not in manifest
+
+
+def test_build_bundle_bakes_needs_attention(tmp_workspace, tmp_path):
+    """build_bundle writes api/needs-attention/<inv>.json so the published
+    read-only "Needs attention" tab resolves offline (data-source.loadNeedsAttention
+    -> /api/needs-attention/<slug>.json) instead of hanging on "Scanning…". The
+    live tab hits the query-param route /api/needs-attention?investigation=<slug>,
+    which has no .json in a bundle."""
+    from vivarium_workbench import publish
+    out = tmp_path / "bundle"
+    publish.build_bundle(tmp_workspace, out)
+    f = out / "api" / "needs-attention" / "main-inv.json"
+    assert f.is_file(), "needs-attention/main-inv.json not baked"
+    body = json.loads(f.read_text())
+    assert body.get("investigation") == "main-inv"
+    assert "items" in body and "summary" in body
+    assert "total" in body["summary"]
+
+
+def test_build_bundle_bakes_study_completeness(tmp_workspace, tmp_path):
+    """build_bundle bakes api/study-completeness/<inv>.json so the published
+    investigation page can render the "incomplete studies" banner."""
+    from vivarium_workbench import publish
+    out = tmp_path / "bundle"
+    publish.build_bundle(tmp_workspace, out)
+    f = out / "api" / "study-completeness" / "main-inv.json"
+    assert f.is_file(), "study-completeness/main-inv.json not baked"
+    body = json.loads(f.read_text())
+    assert body.get("investigation") == "main-inv"
+    assert "findings" in body and isinstance(body["findings"], list)
+
+
+def test_build_bundle_strict_refuses_on_completeness_finding(tmp_workspace, tmp_path, monkeypatch):
+    """--strict turns a study-completeness finding into a publish-blocking error:
+    the build raises (CLI exits non-zero) instead of shipping a warning banner.
+    Without --strict the same workspace publishes with a warning."""
+    from vivarium_workbench import publish
+    from vivarium_workbench.lib import study_completeness as sc
+
+    finding = {"investigation": "main-inv", "study": "alpha",
+               "check": "declared_composite_unresolved", "level": "warning",
+               "field_path": "baseline[].composite", "message": "does not resolve"}
+    monkeypatch.setattr(sc, "collect", lambda ws, **k: {
+        "findings": [finding], "total": 1,
+        "by_check": {"declared_composite_unresolved": 1},
+        "by_investigation": {"main-inv": [finding]},
+    })
+
+    # non-strict: succeeds, and still bakes the finding for the banner
+    out1 = tmp_path / "warn"
+    publish.build_bundle(tmp_workspace, out1)
+    baked = json.loads((out1 / "api" / "study-completeness" / "main-inv.json").read_text())
+    assert baked["findings"] and baked["findings"][0]["study"] == "alpha"
+
+    # strict: refuses (raises)
+    out2 = tmp_path / "strict"
+    with pytest.raises(RuntimeError, match="study-completeness gate"):
+        publish.build_bundle(tmp_workspace, out2, strict=True)

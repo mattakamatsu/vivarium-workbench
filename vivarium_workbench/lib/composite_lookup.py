@@ -1,6 +1,6 @@
 """Workspace-local + installed-package composite discovery.
 
-Mirrors viva_superpowers.composite_spec + composite_discovery for the dashboard's
+Mirrors discovery_engine.composite_spec + composite_discovery for the dashboard's
 use. Self-contained: no dependency on pbg-superpowers (which is a Claude Code
 plugin, not always pip-installable in workspace venvs).
 
@@ -229,11 +229,22 @@ def _derive_module_from_spec_id(spec_id: str) -> str:
     return spec_id
 
 
+#: Set by the env worker's ``main`` (``env_worker.py``) to its own ``discover_composites`` method: THIS process IS
+#: an env worker, so generator discovery runs here, in-process, and never asks the pool for a (nested) worker. A
+#: hosted worker pod has no backend plugin to launch one with, and a nested local subprocess inside a 1 CPU / 2 GiB
+#: pod is not an environment either -- the worker already is the environment. ``None`` everywhere else.
+IN_WORKER_DISCOVER: Optional[Callable[[], dict]] = None
+
+
 def _discover_generators_via_worker(ws_root: Path) -> dict:
     """``{gid: entry}`` generator composites from the workspace's env worker
     (so the HTTP process never imports ``@composite_generator`` modules). Soft-
     degrades to ``{}`` when the worker is unavailable — the same spec-only fallback
-    as when pbg-superpowers isn't importable."""
+    as when pbg-superpowers isn't importable. Inside an env worker
+    (:data:`IN_WORKER_DISCOVER`), the same discovery runs in-process."""
+    if IN_WORKER_DISCOVER is not None:
+        r = IN_WORKER_DISCOVER()
+        return r.get("generators", {}) if isinstance(r, dict) else {}
     from vivarium_workbench.lib.env_worker_client import EnvWorkerUnavailable
     from vivarium_workbench.lib.env_worker_pool import get_pool
     try:
@@ -749,7 +760,7 @@ def unresolved_study_composite_refs(spec: dict, known_ids: set[str]) -> list[str
     """Return the study's declared composite refs that DON'T resolve to any
     registered composite id.
 
-    Prefers ``viva_superpowers.report_linter.unresolved_composite_refs`` (the
+    Prefers ``discovery_engine.reporting.linter.unresolved_composite_refs`` (the
     canonical, spec-only contract) when available; falls back to the local
     extraction + last-segment match. Defensive: never raises.
 
@@ -764,7 +775,7 @@ def unresolved_study_composite_refs(spec: dict, known_ids: set[str]) -> list[str
     """
     known = set(known_ids)
     try:
-        from viva_superpowers.report_linter import unresolved_composite_refs as _ps
+        from discovery_engine.reporting.linter import unresolved_composite_refs as _ps
         flagged = list(_ps(spec, known))
     except Exception:  # noqa: BLE001 — older/absent viva_superpowers → local fallback
         return [r for r in _study_composite_refs(spec) if not _ref_resolves(r, known)]
@@ -860,8 +871,6 @@ def composites_data(ws_root: Path, *, scope: str = "all") -> dict:
                 rec["preferred_time"] = None
             mod = rec.get("module") or ""
             rec["workspace_local"] = bool(mod == pkg or mod.startswith(ws_prefix_dot))
-            # Composite contract-audit needs a built core (deferred); specs are discovered coreless.
-            rec["contract_audit"] = {"status": "unavailable"}
             out.append(rec)
         out = filter_composites(out, ws_data)
         out = _dedupe_alias_composites(out)

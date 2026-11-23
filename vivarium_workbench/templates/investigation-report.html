@@ -207,6 +207,10 @@ a:hover{text-decoration:underline}
   text-transform:uppercase;color:var(--warn);background:var(--warn-soft);padding:3px 10px;border-radius:999px}
 .claim{font-family:var(--serif);font-size:16.5px;color:var(--ink);margin:8px 0 2px;max-width:none;font-style:italic}
 .biology{color:var(--ink-2);font-size:14px;margin:8px 0 4px;max-width:none}
+.study-thesis{color:var(--ink);font-size:14px;line-height:1.5;margin:8px 0 4px;max-width:none}
+.study-result{margin:10px 0 4px;max-width:none}
+.study-result .ov-k{font-size:10.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--ink-3);margin-bottom:2px}
+.study-result>*:not(.ov-k){color:var(--ink);font-size:14px;line-height:1.5;margin:0}
 
 /* spine stage */
 .stage{margin-top:22px;padding-top:20px;border-top:1px solid var(--line)}
@@ -234,6 +238,15 @@ a:hover{text-decoration:underline}
 .ttable .tname{font-weight:600}
 .ttable .texp{color:var(--ink-3);font-family:var(--mono);font-size:12px}
 .ttable .tv{text-align:right;white-space:nowrap}
+/* compact, uniform test rows (statement + verdict chip + one muted meta line) */
+.tests-list{margin-top:4px}
+.test-row{padding:7px 0;border-top:1px solid var(--line)}
+.test-row:first-child{border-top:none}
+.test-head{display:flex;gap:10px;align-items:baseline;justify-content:space-between}
+.test-desc{font-weight:600;font-size:12.5px;color:var(--ink-2)}
+.test-row .fmeta{margin-top:3px;font-size:11px;color:var(--ink-3);line-height:1.5}
+.test-row .fmeta .mono{font-family:var(--mono);font-size:10.5px;color:var(--ink-3)}
+.test-row .fmeta .sep{color:var(--line-2);margin:0 2px}
 
 /* decision box */
 .decbox{display:flex;gap:14px;align-items:flex-start;padding:14px 16px;background:var(--sunken);
@@ -275,6 +288,44 @@ figcaption{color:var(--ink-2);font-size:12.5px;margin-top:8px;max-width:none}
    and its (often full-document) CSS can't leak into the report. onload sizes it
    to content; this is the pre-resize default. */
 .viz-frame{width:100%;border:1px solid var(--line);border-radius:12px;background:var(--surface);height:460px;display:block}
+/* report card (SIM vs EXPT): inline verdict table + SVG chart gallery */
+.report-card{margin:8px 0}
+.rc-badge{display:inline-block;margin:4px 0 10px;padding:4px 12px;border-radius:999px;background:var(--surface-2,#eef0f2);font-weight:600;font-size:13px}
+.rc-table{width:100%;border-collapse:collapse;margin:8px 0;font-size:13px}
+.rc-table th{text-align:left;color:var(--ink-3);font-weight:600;border-bottom:1px solid var(--line);padding:4px 8px}
+.rc-table td{padding:5px 8px;border-bottom:1px solid var(--line-2,var(--line));vertical-align:baseline}
+.rc-table tr.rc-grp td{font-weight:700;background:var(--surface-2,#f6f8fa);color:var(--ink);padding-top:8px}
+.rc-table .rc-ax{width:42%}
+.rc-meter{color:var(--ink-2);font-size:12px;margin-left:4px}
+.rc-charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:10px}
+.rc-chart{margin:0;border:1px solid var(--line);border-radius:10px;padding:8px;background:var(--surface,#fff);break-inside:avoid;page-break-inside:avoid}
+.rc-chart svg{width:100%;height:auto;display:block}
+/* overview table-of-contents (replaces the dependency graph) */
+.toc{margin:4px 0}
+.toc-row{display:flex;gap:14px;padding:13px 0;border-top:1px solid var(--line)}
+.toc-row:first-child{border-top:none}
+.toc-num{font-family:var(--mono);font-size:13px;color:var(--ink-3);font-weight:600;text-decoration:none;padding-top:2px;min-width:22px;flex:none}
+.toc-num:hover{color:var(--accent)}
+.toc-body{flex:1;min-width:0}
+.toc-h{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px}
+.toc-title{font-weight:650;font-size:15px;color:var(--ink);text-decoration:none}
+.toc-title:hover{color:var(--accent)}
+.toc-status{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600}
+.toc-status .g{width:7px;height:7px;border-radius:50%;display:inline-block;flex:none}
+.toc-ctrl{font-size:11px;color:var(--warn)}
+.toc-line{display:flex;gap:6px;font-size:13px;line-height:1.45;margin-top:3px;color:var(--ink-2)}
+.toc-find{color:var(--ink)}
+.toc-k{flex:none;min-width:34px;font-size:10px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--ink-3);padding-top:2px}
+/* finding block: narrative forward, markers + provenance code subtle */
+.finding-traceability{margin:11px 0}
+.finding-traceability .rationale{color:var(--ink);font-size:14px;line-height:1.5;margin-top:0}
+.finding-traceability .fmeta{margin-top:4px;font-size:11.5px;color:var(--ink-3);line-height:1.5}
+.finding-traceability .fid{font-weight:600;color:var(--ink-2)}
+.finding-traceability .fmeta .etier{font-size:10px;font-weight:600;padding:1px 6px;opacity:.85}
+.finding-traceability .fmeta code{font-family:var(--mono);font-size:10.5px;color:var(--ink-3);background:none;padding:0}
+.finding-traceability .fmeta .trace-link{color:var(--ink-3);text-decoration:none;border-bottom:1px dotted var(--line-2)}
+.finding-traceability .fmeta .trace-link:hover{color:var(--accent)}
+.finding-traceability .fmeta .sep{color:var(--line-2);margin:0 2px}
 /* embedded REAL bigraph-loom (primary Model view) */
 .loom-real-slot{position:relative;border:1px solid var(--line);border-radius:12px;background:var(--surface);height:560px;overflow:hidden;resize:vertical;min-height:280px}
 .loom-real-slot iframe{width:100%;height:100%;border:0;display:block}
@@ -322,8 +373,20 @@ details.exp .body{font-size:13.5px;color:var(--ink-2);margin-top:8px;max-width:n
 .ho-dir{font-size:11px;font-weight:700;letter-spacing:.03em;color:var(--ink-2);white-space:nowrap}
 .ho-who{color:var(--ink-3);font-weight:600}
 .ho-items{display:flex;gap:5px;flex-wrap:wrap}
-.tech-record{margin-top:14px;padding-top:12px;border-top:1px dashed var(--line-2)}
-.tech-record>.body{margin-top:12px}
+.tech-record{margin-top:14px;padding-top:10px;border-top:1px dashed var(--line-2)}
+.tech-record>summary{font-size:11.5px;font-weight:600;color:var(--ink-3);letter-spacing:.02em}
+/* the technical record is supporting material — render it compact + muted */
+.tech-record>.body{margin-top:10px;font-size:12.5px;color:var(--ink-2)}
+.tech-record>.body .kicker{font-size:10.5px;color:var(--ink-3)}
+.tech-record>.body .texp,.tech-record>.body .mono{font-size:11.5px;color:var(--ink-3)}
+.tech-record>.body .kv .rationale{font-size:12px;color:var(--ink-2)}
+/* inline technical record (no dropdown) — same compact/muted supporting-material look */
+.tech-record-inline{margin-top:14px;padding-top:10px;border-top:1px dashed var(--line-2)}
+.tech-record-inline>.sec-sub{font-size:11.5px;font-weight:600;color:var(--ink-3);letter-spacing:.02em;text-transform:uppercase}
+.tech-record-inline>.body{margin-top:10px;font-size:12.5px;color:var(--ink-2)}
+.tech-record-inline>.body .kicker{font-size:10.5px;color:var(--ink-3)}
+.tech-record-inline>.body .texp,.tech-record-inline>.body .mono{font-size:11.5px;color:var(--ink-3)}
+.tech-record-inline>.body .kv .rationale{font-size:12px;color:var(--ink-2)}
 
 /* appendix */
 .appendix{margin:52px 0 24px}
@@ -567,21 +630,75 @@ footer .wrap{display:flex;flex-direction:column;gap:6px}
 <div class="topbar"><div class="wrap">
   <span class="brand">Vivarium <span class="dot">·</span> Workbench</span>
   <span class="switch-label" id="wsname"></span>
+  <button id="dl-html-btn" onclick="__dlPageHtml()" title="Download this report as a self-contained .html file"
+          style="font:inherit;font-size:12.5px;line-height:1;cursor:pointer;border:1px solid var(--line);background:none;color:var(--ink-2);border-radius:8px;padding:7px 11px;white-space:nowrap">&#8595; HTML</button>
   <button class="themebtn" id="themebtn" title="Toggle theme">◐</button>
 </div></div>
+<script>
+// Download-at-the-top: save THIS page as a self-contained .html without going
+// back to the Export menu. Serializes the live DOM (no network — the report is
+// fully self-contained, and this works live or opened from a file).
+function __dlPageHtml(){
+  var name = (document.title || 'report').replace(/\s+[—-]\s+report$/i,'').replace(/[^\w.-]+/g,'_') || 'report';
+  try {
+    var html = '<!doctype html>\n' + document.documentElement.outerHTML;
+    var b = new Blob([html], {type:'text/html'});
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(b); a.download = name + '.html';
+    document.body.appendChild(a); a.click();
+    setTimeout(function(){ URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+  } catch(e){ /* ignore */ }
+}
+</script>
 
 <main id="app"></main>
 
-<button class="fbfloat" id="fbfloat">Review &amp; export <span class="cnt" id="fbcnt">0</span></button>
-<div class="modal-bg" id="modalbg"><div class="modal">
-  <h3>Feedback report</h3>
-  <div class="sub">Your notes across the report, as a YAML feedback document — the same shape the workbench ingests. Copy it, or select all and save.</div>
-  <textarea id="fbyaml" spellcheck="false" readonly></textarea>
-  <div class="mfoot">
-    <button id="fbcopy">Copy YAML</button>
-    <button class="primary" id="fbclose">Close</button>
-  </div>
-</div></div>
+<!-- Inline expert-feedback: the shared engine (single source:
+     static/study-feedback.js) decorates every `.fbsection` and study card with a
+     hover-corner 💬 and shows a bottom-right export button once notes exist. The
+     engine source is inlined by render_html (token below) so the downloaded
+     report stays self-contained; it emits the canonical meta+annotations YAML. -->
+<script>window.__VIVA_FB_META__ = __FEEDBACK_META__;</script>
+<script>
+window.__VIVA_FB_CONFIG__ = (function () {
+  function slugify(s) { return (String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48)) || "x"; }
+  function meta() { return window.__VIVA_FB_META__ || {}; }
+  function cardOf(el) { return el.closest && el.closest('section.card[id^="s-"]'); }
+  function cardSlug(card) { return card ? (card.id || "").replace(/^s-/, "") : ""; }
+  function cardTitle(card) { var t = card && card.querySelector(".ctitle"); return (t && t.textContent.trim()) || cardSlug(card); }
+  function localKey(el) {
+    var id = (el.id || "").trim();
+    if (id) return slugify(id);
+    var sl = el.querySelector(":scope > .slabel"); if (sl) return slugify(sl.textContent);
+    var h = el.querySelector(".sec-h h2, h2, h3, figcaption"); if (h) return slugify(h.textContent);
+    return "section";
+  }
+  function sectionLabel(el) {
+    var h = el.querySelector(":scope > .slabel, .sec-h h2, h2, h3, figcaption");
+    return (h && h.textContent.trim().slice(0, 80)) || localKey(el);
+  }
+  return {
+    context: "investigation",
+    observeRoot: "#app",
+    title: "Feedback on " + ((meta().title) || meta().investigation || "investigation"),
+    meta: { investigation: function () { return meta().investigation || ""; } },
+    storeId: "inv." + slugify(meta().investigation || "investigation"),
+    allowInvestigationEdit: false,
+    noSave: true,
+    groups: [{ id: "studies", name: "Per-study" }, { id: "investigation", name: "Investigation" }],
+    regions: [
+      { sel: 'section.card[id^="s-"]', group: "studies",
+        sid: function (el) { return "study-" + slugify(cardSlug(el)); },
+        label: function (el) { return "Study: " + cardTitle(el); } },
+      { sel: ".fbsection",
+        group: function (el) { return cardOf(el) ? "studies" : "investigation"; },
+        sid: function (el) { var c = cardOf(el); return c ? "study-" + slugify(cardSlug(c)) + "-" + localKey(el) : "investigation-" + localKey(el); },
+        label: function (el) { var c = cardOf(el); return c ? cardTitle(c) + " · " + sectionLabel(el) : sectionLabel(el); } }
+    ]
+  };
+})();
+</script>
+<script>__FEEDBACK_JS__</script>
 
 <footer><div class="wrap">
   <div>Rendered from workspace <span class="mono" id="foot-ws"></span> · deterministic from investigation + study YAML.</div>
@@ -1046,24 +1163,62 @@ function testsTable(tests, traj){
     const cls=t.classification;
     const fin=finals[name]; const v=fin?(fin.v==='within_tol'?'pass':'fail'):null;
     const exp=(fin&&fin.exp)||(prov[name]&&prov[name].exp)||(t.pass_if&&(t.pass_if.op+' '+t.pass_if.value))||'';
-    const pv=provText((prov[name]&&prov[name].provenance))||provText(t.pass_if&&t.pass_if.provenance)||(t.measure&&t.measure.kind==='audit-axis'?('audit axis '+meas):'');
     const obs=(fin&&fin.obs!=null)?`observed ${fmt(fin.obs)}`:'';
     const mg=(fin&&fin.m!=null)?` · margin ${fmt(fin.m)}`:'';
-    return `<tr id="test-${esc(name)}"><td class="tname">${esc(desc||name)}
-        <div class="texp mono">${esc(name)}${cls?' · '+esc(cls):''}${meas?' · '+esc(meas):''}</div>
-        ${pv?`<div class="kv rationale" style="font-size:12px;margin-top:3px">${esc(pv)}</div>`:''}</td>
-      <td class="tv"><div>${exp?`<span class="mono texp">${esc(exp)}</span>`:''} ${v?`<span class="chip ${v}" style="margin-left:6px">${v==='pass'?'✓ pass':'✗ fail'}</span>`:'<span class="chip">pending</span>'}</div>
-        ${obs?`<div class="texp mono" style="margin-top:3px">${esc(obs)}${esc(mg)}</div>`:''}</td></tr>`;
+    const chip=v?`<span class="chip ${v}">${v==='pass'?'✓ pass':'✗ fail'}</span>`:'<span class="chip">pending</span>';
+    const meta=[`<span class="mono">${esc(name)}</span>${cls?' · '+esc(cls):''}${meas?' · '+esc(meas):''}`];
+    if(exp) meta.push(esc(exp));
+    if(obs) meta.push(esc(obs)+esc(mg));
+    return `<div class="test-row" id="test-${esc(name)}">
+      <div class="test-head"><span class="test-desc">${esc(desc||name)}</span>${chip}</div>
+      <div class="fmeta">${meta.join(' <span class="sep">·</span> ')}</div></div>`;
   }).join('');
-  return `<table class="ttable">${rows}</table>`;
+  return `<div class="tests-list">${rows}</div>`;
 }
 function fmt(n){ if(typeof n!=='number') return esc(n); return Number.isInteger(n)?n:(Math.abs(n)<0.01?n.toExponential(1):n.toFixed(2)); }
+// Report card (SIM vs EXPT): render the structured per-axis verdict table +
+// the inlined SVG comparison charts (extracted server-side in
+// investigation_report._embed_report_card). Inline, so it paginates in a PDF —
+// the full-page report-card HTML can't (iframes don't paginate / print).
+function _rcVerdictChip(v){
+  v=String(v||'').toLowerCase(); if(v==='within_tol') v='pass';
+  const glyph={pass:'✓',warn:'≈',fail:'✗',ungraded:'–'}[v]||esc(v||'–');
+  const cls={pass:'pass',warn:'warn',fail:'fail'}[v]||'';
+  return `<span class="chip ${cls}" title="${esc(v)}">${glyph}</span>`;
+}
+function _rcHumanize(s){ return String(s||'').replace(/[_-]+/g,' ').replace(/\b\w/g,c=>c.toUpperCase()); }
+function reportCardFig(rc){
+  const v=rc.verdict||{}, charts=rc.charts||[], groups=v.groups||{};
+  const ref=v.reference_model?`<div class="texp" style="color:var(--ink-3);margin-bottom:6px">model vs <b>${esc(v.reference_model)}</b></div>`:'';
+  const tally={pass:0,warn:0,fail:0,ungraded:0};
+  Object.values(groups).forEach(g=>((g&&g.axes)||[]).forEach(a=>{ let k=String(a.verdict||'ungraded').toLowerCase(); if(k==='within_tol')k='pass'; if(tally[k]==null)k='ungraded'; tally[k]++; }));
+  const badge=`<div class="rc-badge"><b>${esc(String(v.overall||'').toUpperCase()||'—')}</b> · ${tally.pass}✓ ${tally.warn}≈ ${tally.fail}✗ ${tally.ungraded}–</div>`;
+  let rows='';
+  Object.keys(groups).forEach(gk=>{
+    const axes=((groups[gk]||{}).axes)||[]; if(!axes.length) return;
+    rows+=`<tr class="rc-grp"><td colspan="2">${esc(_rcHumanize(gk))}</td></tr>`;
+    axes.forEach(a=>{
+      // `meter` is the human-readable summary ("R² 0.645 — 3979 genes"); `detail`
+      // is a raw dict, so prefer meter and never stringify an object.
+      const meter=(typeof a.meter==='string')?a.meter:((typeof a.detail==='string')?a.detail:'');
+      rows+=`<tr><td class="rc-ax">${esc(a.label||a.id||'')}</td><td class="rc-vd">${_rcVerdictChip(a.verdict)}${meter?` <span class="rc-meter">${esc(meter)}</span>`:''}</td></tr>`;
+    });
+  });
+  const table=rows?`<table class="rc-table"><thead><tr><th>Axis</th><th>Assessment</th></tr></thead><tbody>${rows}</tbody></table>`:'';
+  const gallery=charts.length?`<div class="rc-charts">${charts.map(svg=>`<figure class="rc-chart">${svg}</figure>`).join('')}</div>`:'';
+  if(!table && !gallery) return '';
+  return `<div class="report-card"><div class="kicker" style="margin-bottom:4px">Report card — SIM vs EXPT</div>${ref}${badge}${table}${gallery}</div>`;
+}
 // provenance may be a plain string OR an object ({kind, note, ...}); render a
 // readable line, never a stringified object ("[object Object]").
 function provText(p){ if(!p) return ''; if(typeof p==='string') return p;
   if(typeof p==='object') return String(p.note||p.rationale||p.kind||Object.values(p).filter(v=>typeof v==='string').join(' · ')||''); return String(p); }
 
-function fbBubble(key,label){ return `<button class="fbbubble ${FB[key]?'has':''}" data-fb="${esc(key)}" data-fblabel="${esc(label)}" title="Add feedback to this section" aria-label="Add feedback to ${esc(label)}">💬</button>`; }
+// Legacy inline bubble — superseded by the shared feedback engine
+// (static/study-feedback.js, inlined near the end of this document), which
+// decorates every `.fbsection` / study card with a hover-corner. Kept as a
+// no-op so the render markup (which still calls it) stays intact.
+function fbBubble(key,label){ return ''; }
 function part(label, body, key, klabel){ if(!body) return '';
   return `<div class="substage fbsection">${key?fbBubble(key,klabel||label):''}<div class="slabel">${label}</div>${body}</div>`; }
 
@@ -1178,35 +1333,46 @@ function renderStudy(s, inv, idx){
   // before any model / implementation detail (falls back to purpose.question,
   // then the claim, so a question-less study still leads with something).
   const pq = s.purpose && s.purpose.question, pm = s.purpose && s.purpose.mechanism;
-  const question = s.question || pq || s.claim;
-  const claimLine = question? `<div class="claim">${esc(question)}</div>` : '';
+  const question = s.question || pq;
+  const claimLine = question? `<div class="claim">${esc(question)}</div>` : (s.claim?`<div class="claim">${esc(s.claim)}</div>`:'');
+  // human-readable overview under the question — the study's claim (its thesis)
+  // then any biological background. Mirrors the live study Overview; cd2-style
+  // studies carry `claim` + `experiment` but no `biological_summary`, so without
+  // this the card showed only the question.
   const bioText = s.biological_summary || pm;
-  const overview = bioText?`<div class="biology">${esc(bioText)}</div>`:'';
+  const thesis = (question && s.claim && String(s.claim).trim()) ? s.claim : '';
+  const resultText = (s.result && String(s.result).trim()) ? s.result : '';
+  let overview = '';
+  if(thesis) overview += `<div class="study-thesis">${mdLite(thesis)}</div>`;
+  if(bioText) overview += `<div class="biology">${esc(bioText)}</div>`;
+  // the study's RESULT — a human-readable summary of what it found, mirroring the
+  // live study Overview's Result section.
+  if(resultText) overview += `<div class="study-result"><div class="ov-k">Result</div>${mdLite(resultText)}</div>`;
 
-  // MODEL — prefer a pre-rendered bigraph-loom image (offline-safe, config
-  // loaded, from `vivarium-workbench render-loom`); else the live loom iframe;
-  // else the re-drawn static topology / viz.
+  // MODEL — a COMPACT model card: the composite id + topology counts
+  // (processes · compartments · links) + the sourcing decision. The full
+  // interactive 46-process bigraph is NOT drawn in the static report/PDF — it
+  // otherwise spanned pages and repeated verbatim for every study that shares
+  // the composite. The whole diagram lives in the live workbench's loom explorer.
   const bl=(s.baseline||[])[0];
   const _mcid=(s.model_topology&&s.model_topology.composite)||(bl&&bl.composite)||'';
-  const loomRendered = s.model_loom
-    ? `<figure class="loom-embed"><div class="loom-frame" style="height:auto;max-height:640px;overflow:auto">
-         <img src="${s.model_loom}" alt="bigraph-loom view of ${esc(_mcid)}" style="width:100%;display:block"/></div>
-       <figcaption><b>bigraph-loom</b> view of <span class="mono">${esc(_mcid)}</span> — the composite's bigraph with its config loaded.</figcaption></figure>`
-    : '';
-  // The report is a self-contained document (often opened from disk / a static
-  // bundle), so the Model section uses only renderings that need no network:
-  // the pre-rendered bigraph-loom PNG (render-loom) when the composite has one,
-  // else the static bigraph topology drawn from model_topology, then a plain viz.
-  // (The live loom iframe and the re-drawn interactive-SVG loom were both removed:
-  // the iframe failed offline, and the interactive SVG kept recurring in place of
-  // a real loom figure.)
-  let modelBody = loomRendered || (s.model_topology ? loomTopoSVG(s.model_topology) : '') || vizModelSVG(s,inv);
+  const _topo=s.model_topology;
+  let modelBody='';
+  if(_mcid) modelBody+=`<div class="kv"><span class="kv-k">Composite</span> <span class="mono">${esc(_mcid)}</span></div>`;
+  if(_topo){
+    // match loomTopoSVG's counting: compartments = distinct wired compartments
+    // (edge.c) plus top-level stores; links = distinct process↔compartment pairs.
+    const np=(_topo.processes||[]).length, _edges=_topo.edges||[];
+    const _comps=new Set(), _links=new Set();
+    _edges.forEach(e=>{ if(e&&e.c!=null){ _comps.add(e.c); if(e.p!=null) _links.add(e.p+'|'+e.c); } });
+    (_topo.stores||[]).forEach(n=>{ if(n&&n.name!=null) _comps.add(n.name); });
+    const nc=_comps.size, nl=_links.size;
+    modelBody+=`<div class="texp" style="margin-top:4px">${np} process${np===1?'':'es'} · ${nc} compartment${nc===1?'':'s'} · ${nl} link${nl===1?'':'s'}</div>`;
+  }
   if(s.sourcing){
-    modelBody += `<div class="decision-line" style="margin-top:6px"><span class="chip decision">${esc(s.sourcing.decision)}</span>
+    modelBody += `<div class="decision-line" style="margin-top:8px"><span class="chip decision">${esc(s.sourcing.decision)}</span>
       ${(s.sourcing.modules||[]).map(m=>`<span class="chip mod">${esc(m)}</span>`).join(' ')||'<span class="chip mod">new module</span>'}</div>
       ${s.sourcing.rationale?`<div class="kv rationale">${esc(s.sourcing.rationale)}</div>`:''}`;
-  } else if(bl&&bl.composite){
-    modelBody += `<div class="texp mono" style="margin-top:4px">${esc(bl.composite)}</div>`;
   }
 
   // SIMULATION RUN
@@ -1214,15 +1380,27 @@ function renderStudy(s, inv, idx){
   let runBody = runs.length?runs.map(r=>{
     return `<div class="kv" style="margin:6px 0"><span class="chip ${r.status==='completed'?'pass':''}">${esc(r.status)}</span>
       <span class="mono" style="margin-left:8px;color:var(--ink-2)">${esc(r.name||r.module||'')}</span>
-      ${outcomeRows(r.outcomes)}
-      ${r.provenance?`<div class="texp mono" style="margin-top:2px">${esc(provText(r.provenance))}</div>`:''}</div>`;
+      ${outcomeRows(r.outcomes)}</div>`;
   }).join(''):'';
-  // run-command chips: how to reproduce this study + per-variant commands
+  // run-command chips: show the base reproduce command ONCE, then list the
+  // variants cleanly. The variant's `name` in the data is a long descriptive
+  // string ("iter1-0x - vio_gfp_v0_dose0x (GFP off, negative control)"), so the
+  // old per-row full `--variant <name>` command printed the description twice and
+  // was unreadable. Split "<id> - <description>" and list id — description.
   if(s.run_commands){
     const _base = s.run_commands && s.run_commands.baseline;
     if(_base) runBody += `<div class="reproduce-line texp" style="margin-top:6px">Reproduce: ${_runChip(_base)}</div>`;
     const _rcVariants = (s.run_commands && s.run_commands.variants) || [];
-    _rcVariants.forEach(_vc=>{ runBody += `<div class="texp">${esc(_vc.name)}: ${_runChip(_vc && _vc.cmd)}</div>`; });
+    if(_rcVariants.length){
+      const _vrow=(_vc)=>{
+        const nm=String((_vc&&_vc.name)||'');
+        const _i=nm.indexOf(' - ');
+        const vid=_i>0?nm.slice(0,_i):nm, vdesc=_i>0?nm.slice(_i+3):'';
+        return `<li><code class="mono">${esc(vid)}</code>${vdesc?` — ${esc(vdesc)}`:''}</li>`;
+      };
+      runBody += `<div class="texp" style="margin-top:6px">Variants <span style="color:var(--ink-3)">(append <span class="mono">--variant "&lt;name&gt;"</span>)</span>:</div>
+        <ul class="assumptions" style="margin:4px 0 0">${_rcVariants.map(_vrow).join('')}</ul>`;
+    }
   }
 
   // VISUALIZATIONS — split by the declared `display:` intent (set in the study's
@@ -1238,6 +1416,7 @@ function renderStudy(s, inv, idx){
   // single embedded-figure item → its HTML fragment (image / inline Plotly /
   // iframe HTML / skipped note), the same renderings as before.
   const _figItem=(im)=>{
+    if(im.report_card) return reportCardFig(im.report_card);
     if(im.data_uri) return `<figure><img src="${im.data_uri}" alt="${esc(im.name)}" loading="lazy"><figcaption>${esc(im.name)}</figcaption></figure>`;
     // Interactive figure (Plotly): the generator stripped its own Plotly loader
     // and handed us just the graph <div> + its Plotly.newPlot script. Render it
@@ -1248,7 +1427,7 @@ function renderStudy(s, inv, idx){
     if(im.html && im.interactive) return `<figure class="embedded-viz embedded-plotly" style="margin:12px 0"><figcaption class="kicker" style="margin-bottom:6px">${esc(im.name)}</figcaption><div class="plotly-holder">${im.html}</div></figure>`;
     // Any other committed HTML figure keeps the isolated-iframe path.
     if(im.html) return `<figure class="embedded-viz" style="margin:12px 0"><figcaption class="kicker" style="margin-bottom:6px">${esc(im.name)}</figcaption><iframe class="viz-frame" srcdoc="${esc(im.html)}" loading="lazy" onload="try{this.style.height=(this.contentWindow.document.documentElement.scrollHeight+8)+'px';}catch(e){}"></iframe></figure>`;
-    if(im.skipped) return `<div class="texp" style="color:var(--ink-3)">↪ ${esc(im.name)} — ${esc(im.reason||'not inlined')}</div>`;
+    if(im.skipped) return `<div class="texp" style="color:var(--ink-3);font-size:11.5px;font-style:italic">↪ ${esc(im.name)} — ${esc(im.reason||'not inlined')}</div>`;
     return '';
   };
   (s.figures_embedded||[]).forEach(im=>{
@@ -1295,13 +1474,18 @@ function renderStudy(s, inv, idx){
       const bandCites=(ft&&tcites[ft])||[];
       const allCites=[...new Set([...fcites,...bandCites])];
       const tier=evidenceTier(f,s);
-      return `<div class="finding-traceability" style="margin:8px 0">
-        <span class="chip ${ok?'pass':''}">${esc((f.id?f.id+' · ':'')+(f.status||'finding'))}</span>${tier?' '+etierBadge(tier):''}
+      // Narrative-forward: the statement LEADS; the marker (id + evidence tier)
+      // and the provenance (test, divergence, run ids, seeded study) collapse into
+      // one subtle, de-emphasized meta line below it.
+      const _meta=[];
+      _meta.push(`<span class="fid">${esc((f.id?f.id+' · ':'')+(f.status||'finding'))}</span>${tier?' '+etierBadge(tier):''}`);
+      if(ft) _meta.push(`from ${_traceLink('test',ft)}${band?` <span class="pass_if-band mono">${esc((band.op||'')+' '+(band.value!=null?band.value:''))}</span>`:''}${bandCites.length?' '+citeRow(bandCites,'band'):''}`);
+      if(dv!=null) _meta.push(`<span class="finding-divergence">divergence ${esc(dv)}× vs expected</span>`);
+      if(runIds.length) _meta.push(`run ${runIds.map(r=>`<code>${esc(r)}</code>`).join(', ')}`);
+      if(f.seeded_study) _meta.push(`<span class="finding-seeded">seeded ${_traceLink('s',f.seeded_study)}</span>`);
+      return `<div class="finding-traceability">
         <div class="kv rationale">${esc(f.statement||'')}${allCites.length?' '+citeRow(allCites):''}</div>
-        ${ft?`<div class="texp">from test: ${_traceLink('test',ft)}${band?` <span class="pass_if-band mono">${esc((band.op||'')+' '+(band.value!=null?band.value:''))}</span>`:''}${bandCites.length?' '+citeRow(bandCites,'band'):''}</div>`:''}
-        ${dv!=null?`<div class="finding-divergence texp">divergence ${esc(dv)}× vs expected</div>`:''}
-        ${runIds.length?`<div class="texp">runs: ${runIds.map(r=>`<code>${esc(r)}</code>`).join(' ')}</div>`:''}
-        ${f.seeded_study?`<div class="finding-seeded texp">seeded study: ${_traceLink('s',f.seeded_study)}</div>`:''}</div>`;
+        <div class="fmeta">${_meta.join(' <span class="sep">·</span> ')}</div></div>`;
     }).join('');
   }
 
@@ -1386,6 +1570,14 @@ function renderStudy(s, inv, idx){
   let modelSlot=methodsSimsBlock(s);
   if(has(s.key_assumptions)) modelSlot+=`<div class="kicker" style="margin:12px 0 4px">Key assumptions</div><ul class="assumptions">${s.key_assumptions.map(a=>`<li>${esc(a)}</li>`).join('')}</ul>`;
 
+  // Background — the study's conceptual context (study.yaml `concept`), surfaced inline
+  // as its own always-present section so the reader has the framing before the result.
+  const bgBody = (s.concept && String(s.concept).trim()) ? `<div class="sp-v">${mdLite(s.concept)}</div>` : '';
+  // Model & approach — the model (composite + key assumptions) AND how the study tests it
+  // (hypothesis + model experiment + observable + discriminating control), consolidated into
+  // one section instead of two separate slots. Model first, then how it is exercised.
+  const modelApproachBody = modelSlot + hypoBody;
+
   // slot 7 — primary limitation (realized study), else the scaffold's honest caveat
   const limText = s.primary_limitation || s.honest_caveat || '';
   const limSlot = limText?`<div class="card-limitation">${mdLite(limText)}</div>`:'';
@@ -1410,8 +1602,10 @@ function renderStudy(s, inv, idx){
     + part('Tests', testsBody, 'study:'+s.slug+'/tests', s.title+' · Tests')
     + part('Provenance & anchors', anchorsBody, 'study:'+s.slug+'/provenance', s.title+' · Provenance')
     + part('Limitations & follow-ups', debtsBody, 'study:'+s.slug+'/debts', s.title+' · Limitations');
+  // Shown inline as part of the study (no collapsible dropdown) — the supporting
+  // record stays visible rather than hidden behind a "Technical record" expander.
   const techRecord = techInner.trim()
-    ? `<details class="exp tech-record"><summary>Technical record — model internals, full figure set, tests, provenance &amp; follow-ups</summary><div class="body">${techInner}</div></details>`
+    ? `<div class="tech-record-inline"><div class="sec-sub">Technical record</div><div class="body">${techInner}</div></div>`
     : '';
 
   // card badge uses the SAME status derivation as the graph + ladder (workbench
@@ -1428,12 +1622,14 @@ function renderStudy(s, inv, idx){
     ${claimLine}${overview}
     <div class="study-summary">${studySummary(s,inv)}</div>
     <div class="study-detail">
-      ${part('Hypothesis & discriminating control', hypoBody, 'study:'+s.slug+'/hypothesis', s.title+' · Hypothesis')}
-      ${part('Model & key assumptions', modelSlot, 'study:'+s.slug+'/model-assumptions', s.title+' · Model & assumptions')}
+      <!-- ANSWER-FORWARD: lead with the verdict + finding + the decisive figure,
+           then the setup (hypothesis/model/assumptions), then the technical record. -->
+      ${part('Background', bgBody, 'study:'+s.slug+'/background', s.title+' · Background')}
+      ${part('Verdict', decisionBody, 'study:'+s.slug+'/decision', s.title+' · Verdict')}
       ${anyFigFlagged?part('Decisive figure', decisiveFigBody, 'study:'+s.slug+'/decisive-figure', s.title+' · Decisive figure')
                     :part('Visualizations', techFigHtml, 'study:'+s.slug+'/visualizations', s.title+' · Visualizations')}
       ${part('Finding', findingsBody, 'study:'+s.slug+'/findings', s.title+' · Finding')}
-      ${part('Verdict', decisionBody, 'study:'+s.slug+'/decision', s.title+' · Verdict')}
+      ${part('Model & approach', modelApproachBody, 'study:'+s.slug+'/model-approach', s.title+' · Model & approach')}
       ${part('Primary limitation', limSlot, 'study:'+s.slug+'/limitation', s.title+' · Primary limitation')}
       ${part('Downstream state-transfer', handoffBody, 'study:'+s.slug+'/handoff', s.title+' · Handoff')}
       ${techRecord}
@@ -1489,6 +1685,44 @@ function renderArgument(inv){
     ${claims?`<ul class="claimlist">${claims}</ul>`:''}
     ${frames?`<div class="cframes">${frames}</div>`:''}
     ${has(sa.caveats)?`<details class="exp" style="margin-top:12px"><summary>Caveats</summary><div class="body"><ul style="margin:0;padding-left:18px">${sa.caveats.map(c=>`<li>${esc(c)}</li>`).join('')}</ul></div></details>`:''}
+  </div>`;
+}
+// The discovery engine's "what to do next" — value-ranked opportunities, the
+// productivity diagnosis, expert-gated study suggestions, and drift. A graceful
+// no-op when inv.discovery is absent (older viva_superpowers / other workspaces).
+function renderDiscovery(inv){
+  const d=inv.discovery; if(!d) return '';
+  const diag=d.diagnosis||{};
+  const flags=(diag.flags||[]).map(f=>`<span class="chip">${esc(f)}</span>`).join(' ')||'<span class="chip pass">clear</span>';
+  const pr=diag.validator_pass_rate; const prTxt=(pr==null)?'n/a':Math.round(pr*100)+'%';
+  const na=d.next_action;
+  const opps=(d.opportunities||[]).map(o=>{
+    const tgt=String(o.source||'').replace(/^claim:/,'');
+    const s=(o.score>=0?'+':'')+Number(o.score).toFixed(2);
+    return `<tr><td class="mono">${s}</td><td>${esc(o.action)}</td><td>${esc(tgt)}</td><td class="mono" style="color:var(--ink-2)">impact ${o.impact}${o.enable?` · enable ${o.enable}`:''}</td></tr>`;
+  }).join('');
+  const awaiting=(d.suggestions||[]).filter(s=>s.status==='awaiting_expert');
+  const suggRows=awaiting.map(s=>{
+    const needs=String(s.needs||''); const short=needs.length>140?needs.slice(0,140)+'…':needs;
+    return `<li><b>${esc(s.parent||s.id||'')}</b> — needs: ${esc(short)}</li>`;
+  }).join('');
+  const census=Object.entries(d.validator_census||{}).map(([k,v])=>`${v} ${k}`).join(' · ');
+  const plan=(d.execution_plan||[]).map(p=>{
+    const tgt=String(p.source||'').replace(/^claim:/,'');
+    const sc=(p.score>=0?'+':'')+Number(p.score).toFixed(2);
+    const cls=String(p.consequence||'');
+    const badge=cls==='safe'?'chip pass':(cls==='human-only'?'chip':'chip decision');
+    const cmd=p.command?`<div class="mono" style="color:var(--ink-2);font-size:12px;margin-top:2px">${esc(String(p.command).slice(0,120))}</div>`:'';
+    return `<tr><td class="mono">${sc}</td><td>${esc(p.action)}</td><td>${esc(tgt.length>48?tgt.slice(0,48)+'…':tgt)}</td><td><span class="${badge}">${esc(cls)}</span>${cmd}</td></tr>`;
+  }).join('');
+  return `<div class="fbsection measure" id="discovery">
+    <div class="sec-h"><h2>Discovery — what to do next</h2><span class="rule"></span></div>
+    <p style="color:var(--ink-2);font-size:14px">${d.closed?`Closed — acceptance criteria met${d.frontier_size?` · ${d.frontier_size} residual (hardening, non-blocking)`:''}`:`Open · ${d.closure_blocking!=null?`${d.closure_blocking} blocking closure · `:''}frontier ${d.frontier_size}`} · validator pass-rate ${prTxt} · diagnosis: ${flags}${na?` · next: <b>${esc(na.op)}</b> on ${esc(String(na.target).slice(0,60))}`:''}</p>
+    <h3 style="margin:14px 0 6px">Most valuable to investigate <span class="mono" style="color:var(--ink-2);font-weight:400">(value-ranked)</span></h3>
+    <table class="ttable"><tbody><tr><th>score</th><th>action</th><th>target</th><th>why</th></tr>${opps}</tbody></table>
+    ${awaiting.length?`<h3 style="margin:14px 0 6px">Suggested new studies <span class="mono" style="color:var(--ink-2);font-weight:400">(awaiting expert input)</span></h3><ul style="margin:0;padding-left:18px">${suggRows}</ul>`:''}
+    ${plan?`<h3 style="margin:14px 0 6px">Decide — the next action &amp; how it runs <span class="mono" style="color:var(--ink-2);font-weight:400">(gated)</span></h3><table class="ttable"><tbody><tr><th>score</th><th>action</th><th>target</th><th>how &amp; consequence</th></tr>${plan}</tbody></table>`:''}
+    <p style="color:var(--ink-2);font-size:13px;margin-top:10px">drift: ${d.drift.divergences} verdict divergences, ${d.drift.stale_validations} stale validations${census?` · validators: ${census}`:''}</p>
   </div>`;
 }
 // dedicated place for the FINAL investigation-level visualizations
@@ -1586,15 +1820,9 @@ function setFB(key,patch){ FB[key]={...(FB[key]||{}),...patch};
   if(!FB[key].note && !FB[key].disp) delete FB[key]; saveFB(); }
 function fbCount(){ return Object.keys(FB).length; }
 function updateCount(){ const el=document.getElementById('fbcnt'); if(el) el.textContent=fbCount(); }
-function feedbackRow(key,label){ const f=FB[key]||{};
-  return `<div class="fbrow" data-fbkey="${esc(key)}">
-    <span class="fblabel">Feedback · ${esc(label)}</span>
-    <div class="fbdisp">
-      <button data-disp="ok" class="${f.disp==='ok'?'on-ok':''}">👍 Looks right</button>
-      <button data-disp="revise" class="${f.disp==='revise'?'on-rev':''}">✏️ Needs revision</button>
-    </div>
-    <input class="fbnote" placeholder="Add a note…" value="${esc(f.note||'')}"></div>`;
-}
+// Legacy inline editor row — superseded by the shared feedback engine's popover.
+// No-op so render markup that calls feedbackRow('overall', …) stays intact.
+function feedbackRow(key,label){ return ''; }
 function yq(s){ return '"'+String(s).replace(/\\/g,'\\\\').replace(/"/g,'\\"').replace(/\n/g,' ')+'"'; }
 function genYaml(inv){
   const L=['feedback_report:','  investigation: '+inv.slug,'  title: '+yq(inv.title),
@@ -1623,10 +1851,10 @@ function toc(inv){
   // background, ground rules, the key-figure gallery) now lives in the
   // Supplement, reached via the single Supplement link.
   const front=['<a href="#exec-summary" class="exec">Summary</a>'];
+  if(inv.discovery) front.push('<a href="#discovery">Discovery</a>');
   if(inv.spine) front.push('<a href="#spine-presentation">Map</a>');
   if((inv.studies||[]).length) front.push('<a href="#studies">Studies</a>');
   if((syn.quantitative||[]).length||(syn.contradictions||[]).length||(syn.roadmap||[]).length||(Array.isArray(exv.decisions_needed)&&exv.decisions_needed.length)) front.push('<a href="#synthesis-gaps">Synthesis &amp; gaps</a>');
-  if(((syn.validation||{}).items||[]).length!==undefined) front.push('<a href="#validation">Validation</a>');
   if((syn.claim_evidence||[]).length) front.push('<a href="#claim-evidence">Claim–evidence</a>');
   if((syn.studies_index||[]).length) front.push('<a href="#evidence-register">Register</a>');
   if(inv.references&&Object.keys(inv.references).length) front.push('<a href="#references">References</a>');
@@ -1640,7 +1868,6 @@ function toc(inv){
     ['#spine-presentation','Investigation map',!!inv.spine],
     ['#studies','Studies',(inv.studies||[]).length],
     ['#synthesis-gaps','Synthesis & gaps',(syn.quantitative||[]).length||(syn.contradictions||[]).length||(syn.roadmap||[]).length||(Array.isArray(exv.decisions_needed)&&exv.decisions_needed.length)],
-    ['#validation','Validation & reproducibility',((syn.validation||{}).items||[]).length!==undefined],
     ['#claim-evidence','Claim–evidence map',(syn.claim_evidence||[]).length],
     ['#evidence-register','Evidence register (all studies)',(syn.studies_index||[]).length],
     ['#references','References',inv.references&&Object.keys(inv.references).length],
@@ -1649,6 +1876,7 @@ function toc(inv){
     ['#inv-viz','Investigation visualizations',!!renderInvViz(inv)],
     ['#glossary','Glossary',has(inv.glossary)],
     ['#appendix','Appendix',!!inv.catalog],
+    ['#discovery','Discovery — what to do next',!!inv.discovery],
   ].filter(x=>x[2]).map(x=>_ndl(x[0],x[1])).join('');
   const nStudies=(inv.studies||[]).length;
   const studyLinks=(inv.studies||[]).map(s=>_ndl('#s-'+esc(s.slug), esc(s.title||s.slug))).join('');
@@ -1685,7 +1913,7 @@ function spy(){
   const obs=new IntersectionObserver(es=>{es.forEach(e=>{if(e.isIntersecting){
     links.forEach(l=>l.classList.remove('active')); const l=map[e.target.id]; if(l)l.classList.add('active');}});},
     {rootMargin:'-30% 0px -60% 0px'});
-  document.querySelectorAll('#exec-summary,#spine-presentation,#studies,#synthesis-gaps,#validation,#claim-evidence,#evidence-register,#references').forEach(el=>{if(el.id)obs.observe(el);});
+  document.querySelectorAll('#exec-summary,#spine-presentation,#studies,#synthesis-gaps,#claim-evidence,#evidence-register,#references').forEach(el=>{if(el.id)obs.observe(el);});
 }
 
 /* ---------- spine presentation: investigation graph (verdict-badged DAG) ---------- */
@@ -1721,16 +1949,29 @@ function _verdictDagHtml(sp){
     <figcaption>Member studies as a dependency DAG (edges from <span class="mono">parent_studies</span>), each badged with its code-computed gate verdict.</figcaption></div>`;
 }
 function renderSpine(inv){
-  // The graph REUSES the workbench's investigation-DAG rendering (ported), so the
-  // report's graph matches the SPA the user drives. Acceptance-criteria gating
-  // (the gating matrix + the authored acceptance-criteria list) was removed from
-  // the report on request — the spine DATA is untouched, only this rendering.
-  const graph=workbenchDag(inv);
-  if(!graph) return '';
-  return `<div id="spine-presentation" class="fbsection">${fbBubble('spine','Investigation graph')}
-    <div class="sec-h"><h2>The investigation graph</h2><span class="rule"></span></div>
-    <p class="measure" style="color:var(--ink-2);font-size:13.5px;margin:2px 0 8px">The campaign as a dependency graph — each study a node badged with its code-computed status, wired to the studies it builds on.</p>
-    ${graph}</div>`;
+  // A human-digestible OVERVIEW in place of the dependency graph: a table of
+  // contents of the member studies, each with its ASK (the question it tests)
+  // and its FIND (the headline result), linking to the full study card below.
+  const studies=inv.studies||[];
+  if(!studies.length) return '';
+  const rows=studies.map((s,i)=>{
+    const sm=studyStatusMeta(s);
+    const ask=s.question||(s.purpose&&s.purpose.question)||s.claim||'';
+    const find=_whatWeLearn(s);
+    const ctrl=isControl(s);
+    return `<div class="toc-row">
+      <a class="toc-num" href="#s-${esc(s.slug)}">${String(i+1).padStart(2,'0')}</a>
+      <div class="toc-body">
+        <div class="toc-h"><a class="toc-title" href="#s-${esc(s.slug)}">${esc(s.title)}</a>${ctrl?'<span class="toc-ctrl">⚑ control</span>':''}<span class="toc-status" style="color:${sm.color}"><span class="g" style="background:${sm.color}"></span>${esc(sm.label)}</span></div>
+        ${ask?`<div class="toc-line toc-ask"><span class="toc-k">Ask</span><span>${esc(ask)}</span></div>`:''}
+        ${find?`<div class="toc-line toc-find"><span class="toc-k">Find</span><span>${esc(find)}</span></div>`:''}
+      </div>
+    </div>`;
+  }).join('');
+  return `<div id="spine-presentation" class="fbsection">${fbBubble('spine','Overview')}
+    <div class="sec-h"><h2>Overview</h2><span class="rule"></span></div>
+    <p class="measure" style="color:var(--ink-2);font-size:13.5px;margin:2px 0 10px">Each member study — the question it asks and what it found. Jump to any study for the full record.</p>
+    <div class="toc">${rows}</div></div>`;
 }
 
 /* ---------- interactive (Plotly) figures — LAZY, visibility-driven ----------
@@ -1756,7 +1997,7 @@ function _resizeFig(fig){
 function renderPlotlyFigure(fig){
   if(!fig || typeof Plotly==='undefined') return;
   if(fig.dataset.plRendered){ _resizeFig(fig); return; }
-  if(!_isLaidOut(fig)) return;               // not visible yet — wait for a later trigger
+  if(!_isLaidOut(fig)) return;               // not visible yet — never draw at 0px
   fig.dataset.plRendered='1';
   fig.querySelectorAll('script').forEach(old=>{
     try{
@@ -1767,6 +2008,33 @@ function renderPlotlyFigure(fig){
   });
   // one post-layout resize so the plot fills its container exactly
   try{ requestAnimationFrame(()=>_resizeFig(fig)); }catch(e){ _resizeFig(fig); }
+  // a reveal can still be animating/settling: keep the plot fitted as its box changes
+  try{ if(typeof ResizeObserver==='function'){
+    new ResizeObserver(()=>{ if(_isLaidOut(fig)) _resizeFig(fig); }).observe(fig); } }catch(e){}
+}
+// A figure that has been REVEALED (its card was just expanded) but whose layout
+// has not settled yet must not be abandoned: retry on a bounded schedule (two
+// animation frames, then short timeouts up to ~1.2s) until it is laid out, then
+// render once. A figure that is still genuinely hidden (display:none / 0 width)
+// when the schedule ends is left alone — the 0px guard in renderPlotlyFigure
+// stays intact and a later reveal re-arms the retry. Idempotent per figure.
+const _PL_RETRY_MS=[0,50,120,250,450,700,1000,1200];
+function renderPlotlyFigureWhenLaidOut(fig){
+  if(!fig || fig.dataset.plRendered || fig.__plRetrying) return;
+  if(_isLaidOut(fig)){ renderPlotlyFigure(fig); return; }
+  fig.__plRetrying=true;
+  const done=()=>{ fig.__plRetrying=false; };
+  const attempt=()=>{
+    if(fig.dataset.plRendered) return done();
+    if(_isLaidOut(fig)){ renderPlotlyFigure(fig); return done(); }
+    return false;
+  };
+  const step=i=>{
+    if(attempt()!==false) return;
+    if(i>=_PL_RETRY_MS.length) return done();
+    setTimeout(()=>step(i+1), _PL_RETRY_MS[i]);
+  };
+  try{ requestAnimationFrame(()=>requestAnimationFrame(()=>step(0))); }catch(e){ step(0); }
 }
 function setupLazyPlotly(){
   if(typeof Plotly==='undefined') return;    // no shared bundle → leave figures inert
@@ -1775,12 +2043,20 @@ function setupLazyPlotly(){
   // Sweep every figure: render the visible-and-unrendered ones, resize the rest.
   // This is the reliable path for a subnav-tab click / card expand / expand-all —
   // ANY reveal that changes layout — independent of scrolling.
-  const sweep=()=>{ figs.forEach(f=>{ if(_isLaidOut(f)) renderPlotlyFigure(f); }); };
+  // Figures not yet laid out are only retried (bounded) when `reveal` is set —
+  // i.e. a card was just expanded — so collapsed cards never spawn timers.
+  const sweep=(reveal)=>{ figs.forEach(f=>{
+    if(f.dataset.plRendered){ if(_isLaidOut(f)) _resizeFig(f); return; }
+    if(_isLaidOut(f)) renderPlotlyFigure(f);
+    else if(reveal===true && f.closest('.card:not(.collapsed)')) renderPlotlyFigureWhenLaidOut(f);
+  }); };
+  const revealSweep=()=>{
+    try{ requestAnimationFrame(()=>requestAnimationFrame(()=>sweep(true))); }catch(e){ sweep(true); } };
   // Primary: IntersectionObserver renders a figure as it scrolls into view (or
   // becomes visible when its card expands). rootMargin pre-renders slightly early.
   try{
     const io=new IntersectionObserver(entries=>{
-      entries.forEach(en=>{ if(en.isIntersecting){ renderPlotlyFigure(en.target);
+      entries.forEach(en=>{ if(en.isIntersecting){ renderPlotlyFigureWhenLaidOut(en.target);
         if(en.target.dataset.plRendered) io.unobserve(en.target); } });
     }, {root:null, rootMargin:'250px 0px', threshold:0.01});
     figs.forEach(f=>io.observe(f));
@@ -1789,16 +2065,16 @@ function setupLazyPlotly(){
   // expand, subnav tab, expand-all) → sweep on the next frame.
   try{
     const mo=new MutationObserver(ms=>{ if(ms.some(m=>m.attributeName==='class')){
-      try{ requestAnimationFrame(sweep); }catch(e){ sweep(); } } });
+      revealSweep(); } });
     document.querySelectorAll('.card').forEach(c=>mo.observe(c,{attributes:true,attributeFilter:['class']}));
   }catch(e){}
   // Subnav tab / index click expands + scrolls its target card; sweep just after.
   document.addEventListener('click', e=>{ try{ if(e.target.closest('.subnav a')||e.target.id==='expandall'){
-    setTimeout(sweep,60); setTimeout(sweep,220); } }catch(err){} }, true);
+    revealSweep(); setTimeout(()=>sweep(true),60); setTimeout(()=>sweep(true),220); } }catch(err){} }, true);
   // Keep already-drawn figures crisp on viewport resize.
   window.addEventListener('resize', ()=>{ figs.forEach(f=>{ if(f.dataset.plRendered) _resizeFig(f); }); });
   // Anchored deep-link (opening the report at #s-<slug>): render after layout.
-  try{ setTimeout(sweep,120); }catch(e){}
+  try{ setTimeout(()=>sweep(true),120); }catch(e){}
 }
 
 // Print / PDF preparation — called by the server-side PDF renderer (Playwright).
@@ -1815,6 +2091,10 @@ window.__reportPrintPrep = function(){
     // below ensures figures inside the now-visible cards render + fit the page.
     try{ document.querySelectorAll('.card.collapsed').forEach(c=>c.classList.remove('collapsed')); }catch(e){}
     try{ document.querySelectorAll('details').forEach(d=>{ d.open=true; }); }catch(e){}
+    // The details are force-open in the PDF, so their expander summaries are just
+    // redundant headers — hide the 'Technical record' one (the live HTML keeps it
+    // as the clickable section header).
+    try{ document.querySelectorAll('.tech-record>summary').forEach(s=>{ s.style.display='none'; }); }catch(e){}
     try{ setupLazyPlotly(); }catch(e){}
     try{ document.querySelectorAll('figure.embedded-plotly').forEach(f=>{ try{ renderPlotlyFigure(f); }catch(e){} }); }catch(e){}
     // Re-fit every Plotly figure to its container (page) width. The saved figures
@@ -1847,12 +2127,19 @@ window.__reportPrintPrep = function(){
       const proms=[];
       try{
         if(!(window.Plotly && Plotly.toImage)) return proms;
+        // Rasterize EVERY rendered Plotly figure to a static PNG (not only the
+        // WebGL/canvas ones): a canvas doesn't capture in the headless print
+        // surface, and a figure that never got a real-width layout renders as a
+        // tall BLANK bordered box. toImage gives a PNG that always prints; if it
+        // fails (a figure that never actually drew), hide the empty holder so it
+        // leaves no blank space. SVG→PNG at scale 2 is crisp enough for an A4 PDF.
         document.querySelectorAll('figure.embedded-plotly .plotly-graph-div, figure.embedded-plotly .js-plotly-plot').forEach(gd=>{
           try{
-            if(!gd.querySelector('canvas')) return;   // SVG figure already prints
             const holder=gd.closest('.plotly-holder')||gd.parentElement;
             const w=Math.max(220, ((holder&&holder.clientWidth)||680)-14);
             const h=Math.max(220, gd.clientHeight||gd.offsetHeight||440);
+            const _hideFig=function(){ try{ const fig=gd.closest('figure.embedded-plotly'); if(fig) fig.style.display='none'; }catch(e){} };
+            if(!gd.data || !gd.data.length){ _hideFig(); return; }  // never drew → no blank box
             proms.push(Plotly.toImage(gd,{format:'png', width:w, height:h, scale:2}).then(function(uri){
               try{
                 const img=document.createElement('img');
@@ -1860,7 +2147,7 @@ window.__reportPrintPrep = function(){
                 img.style.width='100%'; img.style.height='auto'; img.style.display='block';
                 if(gd.parentNode) gd.parentNode.replaceChild(img, gd);
               }catch(e){}
-            }).catch(function(){}));
+            }).catch(_hideFig));
           }catch(e){}
         });
       }catch(e){}
@@ -1892,7 +2179,29 @@ window.__reportPrintPrep = function(){
     }catch(e){}
     // Settle (figures + graph laid out), THEN rasterize WebGL figures and resolve
     // once every static snapshot has been swapped in.
-    const _finish=()=>{ try{ Promise.all(_rasterizePlotly()).then(function(){setTimeout(resolve,500);}, function(){setTimeout(resolve,500);}); }catch(e){ setTimeout(resolve,700); } };
+    // Inline-ify committed-HTML / local: viz figures: they render in a viz-frame
+    // <iframe> that collapses to a thin strip in a static PDF. Pull each iframe's
+    // SVG into the page so it prints (colony vizzes, committed SVG charts). A
+    // figure whose iframe has no SVG is left as-is.
+    function _inlineVizFrames(){
+      try{
+        document.querySelectorAll('iframe.viz-frame').forEach(function(fr){
+          try{
+            var doc=fr.contentDocument; if(!doc) return;
+            var svgs=doc.querySelectorAll('svg'); if(!svgs.length) return;
+            var wrap=document.createElement('div'); wrap.className='viz-inlined';
+            svgs.forEach(function(sv){
+              var c=sv.cloneNode(true);
+              c.removeAttribute('height'); c.removeAttribute('width');
+              c.style.width='100%'; c.style.height='auto'; c.style.display='block'; c.style.margin='6px 0';
+              wrap.appendChild(c);
+            });
+            if(fr.parentNode) fr.parentNode.replaceChild(wrap, fr);
+          }catch(e){}
+        });
+      }catch(e){}
+    }
+    const _finish=()=>{ try{ _inlineVizFrames(); }catch(e){} try{ Promise.all(_rasterizePlotly()).then(function(){setTimeout(resolve,500);}, function(){setTimeout(resolve,500);}); }catch(e){ setTimeout(resolve,700); } };
     let n=0; const tick=()=>{ if(++n<6){ try{requestAnimationFrame(tick);}catch(e){setTimeout(tick,16);} } else { _finish(); } };
     try{ requestAnimationFrame(tick); }catch(e){ _finish(); }
   });
@@ -2315,6 +2624,7 @@ function execSummary(inv){
     <div class="sec-h"><h2>Executive summary</h2><span class="rule"></span></div>
     ${q?`<p class="prose" style="font-size:16px;margin:2px 0 8px"><b>Question.</b> ${esc(q)}</p>`:''}
     ${verdict?`<div class="prose" style="font-size:15.5px">${mdLite(verdict)}</div>`:''}
+    ${(ex.verdict_detail||'').trim()?`<div class="prose measure" style="font-size:14px;color:var(--ink-2);margin:6px 0 0">${mdLite(ex.verdict_detail)}</div>`:''}
     ${gl?`<div style="margin-top:12px"><div class="kicker" style="margin-bottom:6px">Milestone outcomes</div><div>${gl}</div></div>`:''}
     <p class="measure" style="color:var(--ink-2);font-size:12.5px;margin:12px 0 0;line-height:1.5">
       Across <b>${c.total||0}</b> studies — <b>${c.supported||0}</b> supported · <b>${c.qualified||0}</b> qualified · <b>${c.refuted||0}</b> refuted · <b>${c.planned||0}</b> planned.
@@ -2801,13 +3111,13 @@ function render(inv){
     ${renderSpine(inv)}
     ${renderStudies(inv)}
     ${synthesisAndGaps(inv)}
-    ${validationSection(inv)}
     ${claimEvidenceMap(inv)}
     ${evidenceRegister(inv)}
     ${renderReferences(inv)}
     ${renderInvViz(inv)}
     ${renderGlossary(inv)}
-    ${renderAppendix(inv)}</div>`+
+    ${renderAppendix(inv)}
+    ${renderDiscovery(inv)}</div>`+
     `<div class="wrap">
       <div class="sec-h" id="report-feedback"><h2>Report feedback</h2><span class="rule"></span></div>
       <p style="color:var(--ink-2);font-size:14px;max-width:none">Leave an overall note, and per-study notes on each study card. Then <b>Review &amp; export</b> assembles them into a YAML feedback report.</p>
@@ -2873,27 +3183,8 @@ app.addEventListener('click',e=>{
   const head=e.target.closest('.card-h');
   if(head){ head.closest('.card').classList.toggle('collapsed'); }
 });
-// modal
-const modalbg=document.getElementById('modalbg');
-// "Review & export" downloads the YAML feedback report straight to the downloads
-// folder (no modal). A Blob + transient <a download> — works in the served page.
-document.getElementById('fbfloat').onclick=()=>{
-  const yaml=genYaml(INV);
-  const blob=new Blob([yaml],{type:'application/x-yaml'});
-  const url=URL.createObjectURL(blob);
-  const a=document.createElement('a');
-  a.href=url; a.download='feedback-'+(INV.slug||'investigation')+'.yaml';
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(()=>URL.revokeObjectURL(url),1000);
-  const btn=document.getElementById('fbfloat');
-  const prev=btn.innerHTML; btn.innerHTML='Downloaded ✓';
-  setTimeout(()=>{btn.innerHTML=prev;},1600);
-};
-document.getElementById('fbclose').onclick=()=>modalbg.classList.remove('open');
-modalbg.onclick=e=>{ if(e.target===modalbg) modalbg.classList.remove('open'); };
-document.getElementById('fbcopy').onclick=()=>{ const ta=document.getElementById('fbyaml'); ta.select();
-  try{ navigator.clipboard.writeText(ta.value); }catch(e){ document.execCommand&&document.execCommand('copy'); }
-  document.getElementById('fbcopy').textContent='Copied ✓'; setTimeout(()=>document.getElementById('fbcopy').textContent='Copy YAML',1500); };
+// (Legacy export button + modal removed — the shared feedback engine
+// [static/study-feedback.js, inlined] now owns collection + export.)
 render(INV);
 </script>
 </body>

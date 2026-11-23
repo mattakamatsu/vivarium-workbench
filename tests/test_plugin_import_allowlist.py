@@ -18,6 +18,11 @@ Adding to ALLOWED should be rare and scrutinized. The default answer for new
 compute is to put it in ``vivarium_workbench/lib/`` (see the Phase 2.1k history),
 or inline a trivial helper — not to widen the plugin surface.
 
+Post discovery-engine extraction (viva-superpowers #387) the investigation/study
+framework lives in the ``discovery_engine`` package, which the workbench now
+imports directly. The same AST scan therefore also covers ``discovery_engine``
+against ``ALLOWED_DISCOVERY`` below (declared + must resolve to a real module).
+
 The complementary import-linter contract in pyproject.toml forbids the specific
 modules that were moved out (belt); this test is the allowlist (suspenders).
 """
@@ -27,63 +32,53 @@ import ast
 import pathlib
 
 # module name -> why the workbench is allowed to import it from the plugin.
+#
+# Trimmed to what the workbench ACTUALLY imports (verified by the AST scan below).
+# This used to list ~40 modules — most were dead permissions: modules the workbench
+# now sources from `discovery_engine` instead (study_audit, study_evaluator, rigor,
+# report_linter, …) and phantom entries for discovery_engine-only modules that have
+# no viva_superpowers twin at all (discover, narrative, synthesis, validation, …).
+# The companion `test_no_unused_allowed_entries` keeps this set honest.
 ALLOWED: dict[str, str] = {
-    # --- workbench-free core spine (also imported by v2ecoli/sms-ecoli; the
-    #     study_audit --gate runs it WITHOUT vivarium-workbench installed) ---
-    "study_audit": "L0-L5 audit; audit-gated, must stay workbench-free",
-    "study_evaluator": "core: outcome evaluation",
-    "readout_resolver": "core: readout resolution",
-    "viz_freshness": "core: viz freshness/staleness (de-vendored to plugin-canonical in 2.1a)",
-    "study_io": "core: atomic YAML load/save",
-    "study_status": "core: study test bucketing/status",
-    "workspace_paths": "core: canonical workspace layout resolution",
-    "run_params": "core: run-params sync (also read by the workbench's study_runs)",
-    "diff_reports": "core: cross-iteration test diff (pure stdlib; the agent-feedback signal the flush writes + the Tests panel renders)",
-    "test_audit": "core: deterministic test-sufficiency scoring rendered read-only by the Assurance>Audit panel (workbench-free; also run by /viva-audit-tests)",
-    "loop_state": "core: model-build loop-state reader for the Assurance>Build panel (workbench-free; pure JSON at .pbg/loop/<study>.json)",
-    "build_report": "core: aggregate a run's graded cards into a test_report/v1 (pure stdlib; the flush gates it via study_verdict.severity_gate)",
-    "post_sim": "core: post-sim Step family (AnalysisStep/ResultsHandle/Analysis); the study flush dispatches generic record-based analyses over a run's emitter output without v2ecoli",
-    # --- STAY science modules (external-repo-imported) ---
-    "feedback_tracking": "external-imported; deterministic feedback ledger",
-    "hypotheses": "external-imported; hypothesis support log",
-    "investigation_close": "external-imported; close mechanic (backs /api/iset-close)",
-    "rigor": "external-imported; rigor scorecard",
-    "study_verdict": "external-imported; lifecycle verdicts",
-    # --- compute transitively required BY the workbench-free core, so it is
-    #     itself workbench-free and stays in the plugin (see 2.1k closure map) ---
-    "band_provenance": "closure-blocked (rigor/finding_observations depend on it)",
-    "study_outcomes": "closure-blocked (rigor/study_status/study_verdict depend on it)",
-    "finding_observations": "closure-blocked (study_outcomes depends on it)",
-    "report_linter": "closure-blocked (report -> report_linter, via investigation_close)",
-    "bibtex": "closure-blocked (report_linter depends on it)",
-    "seed_from_followup": "closure-blocked (report_linter depends on it)",
-    "feedback_import": "closure-blocked (feedback_tracking depends on it)",
-    # --- ecosystem ledger + investigation/report derivations that stay plugin-side ---
     "catalog": "ecosystem ledger (canonical_registry); workbench delegates to it",
     "chart_store": "chart manifest store",
-    "readout_migration": "readout-migration status/apply (endpoint-backed)",
-    "investigation_inputs": "investigation input resolution",
-    "investigation_status": "investigation acceptance roll-up",
-    # --- RFC-0005/0006 derive-first inquiry layer (pure dict->dict projections;
-    #     workbench-free core the workbench projects into the argument/narrative
-    #     views + the knowledge step) ---
-    "knowledge_store": "core: canonical-verdict + concept projection (derive-first, pure)",
-    "argument_store": "core: claims + argument-graph projection (derive-first, pure)",
-    "narrative": "core: narrate + audit projection over the argument graph (pure)",
-    "synthesis": "core: synthesis spine + open-calls roll-up (pure)",
-    "relations": "core: study-relation projection feeding the argument graph (pure)",
-    # --- pre-server bootstrap helpers (structurally cannot be HTTP) ---
-    "scaffold": "workspace/investigation scaffolding (backs vwb scaffold-* verbs)",
-    "workspace_catalog": "workspace catalog registration (backs vwb catalog-add)",
-    "paths": "offline workspace-root/layout resolution",
+    "feedback_import": "feedback ledger import (used by feedback_tracking + the flush)",
+    "feedback_tracking": "deterministic feedback ledger",
+    "loop_state": "model-build loop-state reader for the Assurance>Build panel (pure JSON at .pbg/loop/<study>.json)",
+    "run_params": "run-params sync (also read by the workbench's study_runs)",
+    "test_audit": "deterministic test-sufficiency scoring rendered read-only by the Assurance>Audit panel (also run by /viva-audit-tests)",
 }
 
 
-def _workbench_plugin_imports() -> dict[str, set[str]]:
-    """Map each imported ``viva_superpowers`` submodule -> the files importing it."""
+# discovery_engine modules the workbench imports (the investigation/study
+# framework + discovery cycle that moved out of viva_superpowers in #387, now
+# organized into subpackages). The scanner keys on the component right after
+# ``discovery_engine.`` — so this allowlist is at SUBPACKAGE granularity
+# (``study``, ``phases``, …) plus the handful of top-level modules. A new
+# subpackage/module the workbench pulls in must be added here deliberately.
+ALLOWED_DISCOVERY: dict[str, str] = {
+    "projection": "Layer-1 projection: crank/frontier/closure/opportunities/diagnose, knowledge/argument/narrative, resolution",
+    "phases": "Layer-2 cycle A–F: evidence_integrity, candidate_action, experiment_design, model_architect, evaluation, hypotheses, generation",
+    "growth": "growth loop: select-for-launch + seed + refine (previews)",
+    "study": "study data model + lifecycle: io, audit, evaluator, verdict, status, outcomes, readouts, band_provenance, finding_observations",
+    "investigation": "investigation lifecycle: close, inputs, status, reconcile",
+    "reporting": "reports/cards/grading: report linter, rigor, validation, card_*, test_*, grader_freshness",
+    "viz": "figure freshness / appropriateness / proposals",
+    "feedback": "feedback compiler + capability gaps",
+    "integration": "workspace/server plumbing: scaffold, workspace_catalog, workspace_lint, post_sim",
+    "discover": "read-only discovery cycle entry (run_cycle / load_cycle_inputs)",
+    "bibtex": "citation parsing for the report linter",
+    "paths": "offline workspace-root/layout resolution",
+    "workspace_paths": "canonical workspace layout resolution",
+}
+
+
+def _workbench_imports(package: str) -> dict[str, set[str]]:
+    """Map each imported ``package`` submodule -> the files importing it."""
     root = pathlib.Path(__file__).resolve().parents[1] / "vivarium_workbench"
     found: dict[str, set[str]] = {}
-    for f in root.rglob("*.py"):
+    # step P1b (deliberate change): the SMS plugin package ships in the same distribution; check it too.
+    for f in [*root.rglob("*.py"), *(root.parent / "vivarium_workbench_sms").rglob("*.py")]:
         try:
             tree = ast.parse(f.read_text(encoding="utf-8"))
         except SyntaxError:
@@ -92,16 +87,20 @@ def _workbench_plugin_imports() -> dict[str, set[str]]:
         for node in ast.walk(tree):
             mods: list[str] = []
             if isinstance(node, ast.ImportFrom) and node.module:
-                if node.module == "viva_superpowers":
+                if node.module == package:
                     mods = [a.name for a in node.names]
-                elif node.module.startswith("viva_superpowers."):
+                elif node.module.startswith(package + "."):
                     mods = [node.module.split(".")[1]]
             elif isinstance(node, ast.Import):
                 mods = [a.name.split(".")[1] for a in node.names
-                        if a.name.startswith("viva_superpowers.")]
+                        if a.name.startswith(package + ".")]
             for m in mods:
                 found.setdefault(m, set()).add(rel)
     return found
+
+
+def _workbench_plugin_imports() -> dict[str, set[str]]:
+    return _workbench_imports("viva_superpowers")
 
 
 def test_workbench_imports_only_the_declared_plugin_core():
@@ -114,3 +113,39 @@ def test_workbench_imports_only_the_declared_plugin_core():
         "— only if it is genuinely workbench-free core — add it to ALLOWED in "
         "tests/test_plugin_import_allowlist.py with a one-line justification."
     )
+
+
+def test_no_unused_allowed_entries():
+    """Symmetry: every ALLOWED entry must be a module the workbench actually imports.
+    Catches the allowlist re-bloating with dead permissions (the state this trim
+    fixed: ~40 entries granted, 7 used). A removed import => remove its ALLOWED entry."""
+    found = _workbench_plugin_imports()
+    unused = sorted(set(ALLOWED) - set(found))
+    assert not unused, (
+        "ALLOWED grants import rights the workbench never uses (dead permissions):\n"
+        + "\n".join(f"  - {m}" for m in unused)
+        + "\n\nRemove each from ALLOWED in tests/test_plugin_import_allowlist.py; if the "
+        "workbench should import it, add the import instead."
+    )
+
+
+def test_workbench_imports_only_the_declared_discovery_engine_core():
+    found = _workbench_imports("discovery_engine")
+    offenders = {m: sorted(fs) for m, fs in found.items() if m not in ALLOWED_DISCOVERY}
+    assert not offenders, (
+        "vivarium_workbench imports discovery_engine modules not declared in "
+        "ALLOWED_DISCOVERY:\n"
+        + "\n".join(f"  - {m}: {', '.join(fs)}" for m, fs in offenders.items())
+    )
+
+
+def test_declared_discovery_engine_modules_resolve():
+    import importlib.util
+
+    if importlib.util.find_spec("discovery_engine") is None:
+        import pytest
+
+        pytest.skip("discovery_engine not installed")
+    missing = [m for m in _workbench_imports("discovery_engine")
+               if importlib.util.find_spec(f"discovery_engine.{m}") is None]
+    assert not missing, f"imported discovery_engine modules that do not exist: {missing}"

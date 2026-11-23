@@ -15,6 +15,8 @@ types, which is exported (never fabricated).
 from __future__ import annotations
 
 import base64
+import hashlib
+import itertools
 import json
 import re
 from pathlib import Path
@@ -22,11 +24,12 @@ from vivarium_workbench.lib.html_render import esc as _h
 
 import yaml
 
-from vivarium_workbench.lib.path_safety import is_plain_name
+from vivarium_workbench.lib.path_safety import is_plain_name, resolve_inside
 from vivarium_workbench.lib.investigation_members import (
     investigation_member_slugs,
     member_slug,
 )
+from vivarium_workbench.lib.cycle_cache import cached_run_cycle
 from vivarium_workbench.lib.single_study_report import _load_study_spec
 from vivarium_workbench.lib.workspace_paths import WorkspacePaths
 
@@ -44,11 +47,17 @@ _STUDY_KEEP = (
     # the report leads with: the model experiment, the measured observable, and the
     # study's lifecycle/phase + maturity. Additive — each is optional per study.
     "objective", "experiment", "hypothesis", "result", "phase", "kind", "design_status",
+    "concept",  # study background / context prose — rendered as the card's Background block
     "readouts", "discovery_implications", "status",
     # §7 figure-first card: the single discriminating limitation, the cross-study
     # state transfer (handoff.emits/receives), and the planned-scaffold analogs
     # (honest_caveat / proposed_controls) used where a realized study has none.
     "primary_limitation", "handoff", "honest_caveat", "proposed_controls",
+    # the two-axis conclusion verdicts (biological_validation / explanatory_gain)
+    # the study page + single_study_report render from the spec directly; carried
+    # here too so the investigation synthesis/template layer can read them instead
+    # of silently dropping an engine-authored field (architecture-review #6).
+    "conclusion_verdicts",
 )
 
 # 5-state study verdict (mirrors viva_superpowers roll-up): each maps to a glyph
@@ -89,8 +98,15 @@ def _study_verdict(spec, computed_gate) -> str:
 def _outcome_counts(spec) -> dict:
     passed = skipped = failed = 0
     for r in (spec.get("runs") or []):
-        for o in ((r.get("outcomes") or {}).values()):
-            res = str((o or {}).get("result", "")).upper()
+        outcomes = r.get("outcomes") or {}
+        # outcomes may be a dict (test -> outcome) or a list of outcomes; each
+        # outcome may be a dict ({"result": ...}) or a bare result string.
+        values = outcomes.values() if isinstance(outcomes, dict) else outcomes
+        for o in values:
+            if isinstance(o, dict):
+                res = str(o.get("result", "")).upper()
+            else:
+                res = str(o or "").upper()
             if res == "PASS":
                 passed += 1
             elif res in ("SKIP", "SKIPPED", "NA", "N/A"):
@@ -174,13 +190,17 @@ def _build_spine(ws_root, inv_slug: str, studies: list) -> dict:
         "plan_board": detail.get("plan_board") or [],
     }
 
-# inline-image budget: keep the self-contained report a sane size
-_IMG_PER_FILE_MAX = 1_400_000     # skip a single figure larger than this
+# inline-image budget: keep the self-contained report a sane size while still
+# carrying a figure-heavy delivery investigation's full set. A committed result
+# figure is a deliverable, so the cap is generous: a figure-rich investigation
+# (e.g. uc2, ~32 MB of committed PNGs across its studies) must not silently drop
+# its later studies' figures to a per-investigation budget.
+_IMG_PER_FILE_MAX = 3_000_000     # skip a single figure larger than this
 # The model loom is the study's most important figure and a rasterised loom of a
 # large composite legitimately runs past the generic figure cap (e.g. an atlas
 # loom ~1.4-2.5 MB), so it gets its own higher per-file ceiling.
 _LOOM_IMG_PER_FILE_MAX = 3_000_000
-_IMG_TOTAL_MAX = 16_000_000       # stop embedding once the report gets heavy
+_IMG_TOTAL_MAX = 48_000_000       # per-investigation; stop embedding past this
 _IMG_MIME = {".svg": "image/svg+xml", ".png": "image/png", ".gif": "image/gif",
              ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 
@@ -264,25 +284,98 @@ def _strip_inline_plotly_bundle(frag: str) -> str:
     return _INLINE_SCRIPT_RE.sub(_repl, frag)
 
 
+_NEWPLOT_TARGET_RE = re.compile(r"""Plotly\.newPlot\(\s*(['"])(?P<id>[^'"]+)\1""")
+_PFIG_SEQ = itertools.count(1)
+
+
+def _uniquify_graph_div_id(frag: str) -> str:
+    """Rewrite the figure's Plotly graph-div id to one unique to this occurrence.
+
+    Every self-contained Plotly figure we emit uses the same literal id (e.g.
+    ``id="viz"`` with ``Plotly.newPlot("viz", …)``). The report inlines each
+    prepared fragment into ONE shared document, so N figures sharing that id all
+    collide — ``Plotly.newPlot``/``getElementById`` resolve against the first
+    matching node and only the first figure draws (the rest are blank boxes). The
+    same figure can also be inlined in two sections, so a content hash alone still
+    collides; the id must be unique per OCCURRENCE. Combine a content hash with a
+    process-monotonic counter, and rewrite the div id plus the id token in
+    ``newPlot(...)`` / ``getElementById(...)`` / a ``#id`` selector. Guarded: with
+    no resolvable target id the fragment is returned unchanged."""
+    m = _NEWPLOT_TARGET_RE.search(frag)
+    if not m:
+        return frag
+    old = m.group("id")
+    uid = "pfig-%s-%d" % (hashlib.md5(frag.encode("utf-8")).hexdigest()[:8], next(_PFIG_SEQ))
+    o = re.escape(old)
+    frag = re.sub(r"""(id\s*=\s*['"])""" + o + r"""(['"])""", r"\g<1>" + uid + r"\g<2>", frag)
+    frag = re.sub(r"""(Plotly\.newPlot\(\s*['"])""" + o + r"""(['"])""", r"\g<1>" + uid + r"\g<2>", frag)
+    frag = re.sub(r"""(getElementById\(\s*['"])""" + o + r"""(['"])""", r"\g<1>" + uid + r"\g<2>", frag)
+    frag = re.sub(r"""(querySelector\(\s*['"]#)""" + o + r"""(['"])""", r"\g<1>" + uid + r"\g<2>", frag)
+    return frag
+
+
 def _prepare_interactive_figure(html: str) -> "str | None":
     """If ``html`` is a self-contained Plotly figure, return just its body
     fragment — the graph ``<div>`` plus its ``Plotly.newPlot`` script — with any
     per-figure Plotly.js loader (external ``<script src=…plotly…>`` or an inline
-    library bundle) removed. The report supplies one shared Plotly.js and renders
-    this fragment inline in the main document, so every figure uses that single
-    copy. Returns None when the HTML is not a Plotly figure (the caller then keeps
-    the isolated-iframe path for arbitrary HTML). Fully guarded by the caller."""
+    library bundle) removed, and its graph-div id made unique to this occurrence.
+    The report supplies one shared Plotly.js and renders this fragment inline in
+    the main document, so every figure uses that single copy AND its own id (N
+    figures would otherwise collide on a shared ``id="viz"`` and only the first
+    draw). Returns None when the HTML is not a Plotly figure (the caller then
+    keeps the isolated-iframe path for arbitrary HTML). Fully guarded by caller."""
     if "Plotly.newPlot" not in html:
         return None
     m = _BODY_RE.search(html)
     frag = m.group(1) if m else html
     frag = _PLOTLY_SRC_LOADER_RE.sub("", frag)
     frag = _strip_inline_plotly_bundle(frag)
+    frag = _uniquify_graph_div_id(frag)
     return frag.strip()
 
 
 def _humanize_stem(stem: str) -> str:
     return re.sub(r"[-_]+", " ", stem).strip().capitalize()
+
+
+def _inline_html_file(f: Path, budget: list, display_name: str) -> "dict | None":
+    """Read one on-disk HTML figure and return a report figure record. A self-contained Plotly
+    figure is reduced to its body fragment (sharing the report's single Plotly.js); any other
+    HTML stays raw to render in an isolated iframe. Returns a skip placard when the file is too
+    large (so it is never silently dropped) and ``None`` when it cannot be read. Respects the
+    shared inline-size budget (``budget[0]``). Shared by :func:`_embed_html_figures` (study-dir
+    globs) and :func:`_embed_url_visualizations` (``embed_visualizations[].url``)."""
+    try:
+        raw_size = f.stat().st_size
+    except OSError:
+        return None
+    if raw_size > _HTML_RAW_READ_MAX:  # don't even read an enormous file
+        return {"name": display_name, "skipped": True, "reason": "too large to inline"}
+    try:
+        html = f.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    # An interactive Plotly figure is inlined in the main document sharing the report's single
+    # Plotly.js — strip its own loader, keep the graph <div> + newPlot. Any other HTML stays raw.
+    # Guarded: a malformed figure falls back to raw HTML, never fatal.
+    interactive = False
+    frag = html
+    try:
+        prepared = _prepare_interactive_figure(html)
+        if prepared is not None:
+            frag, interactive = prepared, True
+    except Exception:
+        frag, interactive = html, False
+    # budget against the POST-processing size (a stripped interactive figure is tiny even if its
+    # on-disk file bundled a 4.6 MB Plotly.js)
+    fsize = len(frag.encode("utf-8"))
+    if fsize > _HTML_PER_FILE_MAX or budget[0] + fsize > _IMG_TOTAL_MAX:
+        return {"name": display_name, "skipped": True, "reason": "too large to inline"}
+    budget[0] += fsize
+    rec = {"name": display_name, "html": frag}
+    if interactive:
+        rec["interactive"] = True
+    return rec
 
 
 def _embed_html_figures(study_dir: Path, budget: list, skip_names: set) -> list:
@@ -318,44 +411,116 @@ def _embed_html_figures(study_dir: Path, budget: list, skip_names: set) -> list:
             if base in _HTML_FIG_SKIP or base in skip_names or rel in seen:
                 continue
             seen.add(rel)
-            try:
-                raw_size = f.stat().st_size
-            except OSError:
-                continue
-            if raw_size > _HTML_RAW_READ_MAX:  # don't even read an enormous file
-                out.append({"name": _humanize_stem(f.stem), "skipped": True,
-                            "reason": "too large to inline"})
-                continue
-            try:
-                html = f.read_text(encoding="utf-8")
-            except OSError:
-                continue
-            # An interactive Plotly figure is inlined in the main document sharing
-            # the report's single Plotly.js — so strip its own Plotly loader and
-            # keep just the graph <div> + newPlot script. Any other HTML stays raw
-            # and renders in its own isolated iframe. Guarded: a malformed figure
-            # falls back to raw HTML, never fatal.
-            interactive = False
-            frag = html
-            try:
-                prepared = _prepare_interactive_figure(html)
-                if prepared is not None:
-                    frag, interactive = prepared, True
-            except Exception:
-                frag, interactive = html, False
-            # budget against the POST-processing size (a stripped interactive
-            # figure is tiny even if its on-disk file bundled a 4.6 MB Plotly.js)
-            fsize = len(frag.encode("utf-8"))
-            if fsize > _HTML_PER_FILE_MAX or budget[0] + fsize > _IMG_TOTAL_MAX:
-                out.append({"name": _humanize_stem(f.stem), "skipped": True,
-                            "reason": "too large to inline"})
-                continue
-            budget[0] += fsize
-            rec = {"name": _humanize_stem(f.stem), "html": frag}
-            if interactive:
-                rec["interactive"] = True
+            rec = _inline_html_file(f, budget, _humanize_stem(f.stem))
+            if rec is not None:
+                out.append(rec)
+    return out
+
+
+def _embed_url_visualizations(ws_root: Path, embed_list, budget: list, skip_names: set) -> list:
+    """Inline a study's ``embed_visualizations[].url`` figures into the self-contained report.
+
+    An embed references a workspace-root-absolute HTML file (e.g. ``/reports/figures/<group>/
+    fig.html``) — frequently a SHARED figures dir OUTSIDE the study's own ``viz/``/``charts/``
+    dirs, so neither :func:`_embed_html_figures` (study-dir globs) nor :func:`_embed_visualizations`
+    (``image:`` addresses) reaches it. The per-study Visualizations tab iframes the url live, but
+    the investigation report inlines HTML at generation time and so dropped these figures
+    silently. Here we resolve each url UNDER the workspace root (never escaping it, HTML only),
+    inline it through the shared :func:`_inline_html_file`, and respect the inline-size budget.
+
+    ``skip_names`` dedups against figures already embedded via another path. A declared embed whose
+    source file is missing earns a skip placard rather than vanishing; an external / ``api:``-served
+    embed (not an inlinable workspace file) is left to the live dashboard.
+    """
+    out: list = []
+    seen: set = set()
+    for e in (embed_list or []):
+        if not isinstance(e, dict):
+            continue
+        url = str(e.get("url") or "")
+        # Only a local, workspace-root-absolute HTML file can be inlined into a self-contained
+        # report; an external / api-served embed is left to the live dashboard (skipped silently).
+        if not url.startswith("/") or url.startswith(("/api/", "//")):
+            continue
+        name = e.get("name") or _humanize_stem(Path(url).stem)
+        if name in skip_names:
+            continue
+        try:
+            f = resolve_inside(ws_root, url.lstrip("/"), what="embed url", suffixes=(".html",))
+        except Exception:  # escapes the workspace / wrong type → skip, never fatal
+            f = None
+        if f is None or not f.is_file():
+            # declared but not found — surface a placard rather than silently drop it
+            out.append({"name": name, "skipped": True, "reason": "declared embed source not found"})
+            continue
+        key = f.as_posix()
+        if key in seen:
+            continue
+        seen.add(key)
+        rec = _inline_html_file(f, budget, name)
+        if rec is not None:
             out.append(rec)
     return out
+
+
+def _embed_html_addressed(study_dir: Path, viz_list, budget: list) -> "tuple[list, set]":
+    """Embed each ``html:<relpath>`` visualization under its DECLARED name.
+
+    A study may address a committed HTML figure directly
+    (``visualizations[].address: html:viz/foo.html``). Without this, the file is
+    only picked up by the directory glob (:func:`_embed_html_figures`) under a
+    humanized STEM name — the declared name then goes unmatched and the
+    completeness backstop adds a FALSE "not present" placard right beside the
+    figure it actually embedded. Here we embed it under its declared name and
+    return the consumed basenames so the glob does not also embed a stem-named
+    duplicate. Returns ``(figs, consumed_basenames)``. Fully guarded.
+    """
+    out: list = []
+    consumed: set = set()
+    for v in (viz_list or []):
+        if not isinstance(v, dict):
+            continue
+        addr = str(v.get("address") or "")
+        name = v.get("name") or ""
+        if not addr.startswith("html:"):
+            continue
+        rel = addr[len("html:"):]
+        f = (study_dir / rel).resolve()
+        try:
+            f.relative_to(study_dir.resolve())
+        except ValueError:
+            continue  # never read outside the study dir
+        if not f.is_file() or f.suffix.lower() != ".html":
+            continue
+        try:
+            raw_size = f.stat().st_size
+        except OSError:
+            continue
+        consumed.add(f.name)
+        if raw_size > _HTML_RAW_READ_MAX:
+            out.append({"name": name, "skipped": True, "reason": "too large to inline"})
+            continue
+        try:
+            html = f.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        frag, interactive = html, False
+        try:
+            prepared = _prepare_interactive_figure(html)
+            if prepared is not None:
+                frag, interactive = prepared, True
+        except Exception:  # noqa: BLE001
+            frag, interactive = html, False
+        fsize = len(frag.encode("utf-8"))
+        if fsize > _HTML_PER_FILE_MAX or budget[0] + fsize > _IMG_TOTAL_MAX:
+            out.append({"name": name, "skipped": True, "reason": "too large to inline"})
+            continue
+        budget[0] += fsize
+        rec = {"name": name, "html": frag}
+        if interactive:
+            rec["interactive"] = True
+        out.append(rec)
+    return out, consumed
 
 
 def _embed_native_gallery_panels(ws_root, slug: str, budget: list, skip_names: set) -> list:
@@ -398,6 +563,166 @@ def _embed_native_gallery_panels(ws_root, slug: str, budget: list, skip_names: s
         if interactive:
             rec["interactive"] = True
         out.append(rec)
+    return out
+
+
+_REPORT_CARD_SUBDIR = "report_card"
+
+
+def _report_card_dir(study_dir: Path) -> "Path | None":
+    """The study's committed report-card dir (``viz/report_card`` /
+    ``charts/report_card``), if present."""
+    for sub in _HTML_FIG_DIRS:  # ("viz", "charts")
+        d = study_dir / sub / _REPORT_CARD_SUBDIR
+        if d.is_dir():
+            return d
+    return None
+
+
+def _embed_report_card(study_dir: Path, budget: list) -> "dict | None":
+    """Extract a study's committed SIM-vs-EXPT report card into an inline,
+    print-friendly figure: the structured per-axis verdict (from
+    ``viz/report_card/*.verdict.json``) + the self-contained SVG comparison
+    charts pulled out of ``viz/report_card/*.html``.
+
+    The report-card HTML is a FULL-PAGE document; embedded as an ``<iframe>`` it
+    collapses to its header strip in a static PDF (iframes don't paginate), so
+    the actual charts never reached the reader. Here we inline the SVGs + a clean
+    verdict table into the document flow instead. Emitted as a figure named
+    ``report_card`` with ``display: primary`` so it leads the study AND the
+    declared-visualization completeness backstop counts it as present (no false
+    "not in the report" placard). Returns None when the study has no report card.
+    Fully guarded — any read/parse failure yields None so the report never breaks.
+    """
+    d = _report_card_dir(study_dir)
+    if d is None:
+        return None
+    htmls = sorted(d.glob("*.html"))
+    if not htmls:
+        return None
+    html_f = htmls[0]
+    verdict = None
+    vjson = html_f.with_suffix(".verdict.json")
+    if not vjson.is_file():
+        cands = sorted(d.glob("*.verdict.json"))
+        vjson = cands[0] if cands else None
+    if vjson is not None and vjson.is_file():
+        try:
+            verdict = json.loads(vjson.read_text(encoding="utf-8"))
+        except Exception:
+            verdict = None
+    charts: list = []
+    try:
+        raw = html_f.read_text(encoding="utf-8")
+        for m in re.findall(r"<svg\b.*?</svg\s*>", raw, re.IGNORECASE | re.DOTALL):
+            sz = len(m.encode("utf-8"))
+            if sz > _IMG_PER_FILE_MAX or budget[0] + sz > _IMG_TOTAL_MAX:
+                continue
+            budget[0] += sz
+            charts.append(m)
+    except OSError:
+        pass
+    if not isinstance(verdict, dict) and not charts:
+        return None
+    return {"name": "report_card", "display": "primary",
+            "report_card": {"verdict": verdict if isinstance(verdict, dict) else {},
+                            "charts": charts}}
+
+
+def _placard_unaccounted_viz(viz_list, figs: list) -> list:
+    """Completeness backstop: return a VISIBLE ``skipped`` placard for every
+    declared visualization that is not already accounted for in ``figs`` — either
+    embedded (an ``image:`` data-URI, a committed ``viz/*.html``, a run-gallery
+    panel, or an on-demand ``local:`` render) or already placarded.
+
+    A declared viz represented by nothing — e.g. a ``command``/recipe viz whose
+    chart was never committed, or an ``image:`` viz whose file is missing — would
+    otherwise be silently dropped from the report. This closes that last gap so a
+    declared figure is NEVER silently dropped, whatever its address scheme. Matched
+    on the normalized display name (the HTML / gallery embedders humanize stems).
+    """
+    out: list = []
+    accounted = {_norm_fig_name(f.get("name")) for f in figs
+                 if isinstance(f, dict) and f.get("name")}
+    for v in (viz_list or []):
+        if not isinstance(v, dict):
+            continue
+        vname = v.get("name")
+        if not vname or _norm_fig_name(vname) in accounted:
+            continue
+        out.append({"name": vname, "skipped": True,
+                    "reason": "declared visualization is not present in the report "
+                              "(no committed figure, no run output, no live render)"})
+        accounted.add(_norm_fig_name(vname))
+    return out
+
+
+def _embed_local_viz_ondemand(study_dir: Path, viz_list, budget: list,
+                              skip_names: set, hooks) -> list:
+    """Render any declared ``local:`` (class-dispatch) visualization that was NOT
+    already materialized — neither a committed ``viz/*.html`` (``_embed_html_figures``)
+    nor a run ``viz.json`` gallery panel (``_embed_native_gallery_panels``) — by
+    dispatching its viz class IN MEMORY, so a declared visualization is ALWAYS in
+    the self-contained report instead of being silently dropped.
+
+    This closes the gap where a study declares a ``local:`` viz but never committed
+    its rendered HTML and has no run: such a figure used to vanish from the report
+    with no trace. ``hooks`` is ``(inputs_by_class, build_and_run)`` from
+    :func:`vivarium_workbench.lib.viz_render.viz_render_hooks`; when the env worker
+    is unavailable it is ``(None, None)`` and this is a no-op. ``skip_names`` holds
+    the display names already embedded through another path (matched on the
+    normalized name, since the other embedders humanize stems). Respects the shared
+    inline-size budget. A declared viz that still cannot be rendered is recorded as
+    a VISIBLE ``skipped`` placard (fail-loud) — never a silent drop. Fully guarded.
+    """
+    out: list = []
+    if not viz_list:
+        return out
+    inputs_by_class, build_and_run = hooks
+    if build_and_run is None:
+        return out
+    try:
+        from vivarium_workbench.lib.investigations import render_local_viz_html
+    except Exception:  # noqa: BLE001
+        return out
+    norm_skip = {_norm_fig_name(n) for n in skip_names}
+    for v in (viz_list or []):
+        if not isinstance(v, dict):
+            continue
+        addr = str(v.get("address") or "")
+        name = v.get("name") or ""
+        if not addr.startswith("local:"):
+            continue  # static image: / command viz handled by the other embedders
+        if _norm_fig_name(name) in norm_skip:
+            continue  # already embedded via committed HTML or a run gallery
+        try:
+            html = render_local_viz_html(
+                study_dir, v, inputs_by_class=inputs_by_class, build_and_run=build_and_run)
+        except Exception:  # noqa: BLE001 — never let one viz break the report
+            html = None
+        if not html:
+            out.append({"name": name, "skipped": True,
+                        "reason": "declared local: visualization could not be rendered "
+                                  "(no committed viz/*.html, no run, and live render "
+                                  "produced nothing)"})
+            continue
+        frag, interactive = html, False
+        try:
+            prepared = _prepare_interactive_figure(html)
+            if prepared is not None:
+                frag, interactive = prepared, True
+        except Exception:  # noqa: BLE001
+            frag, interactive = html, False
+        fsize = len(frag.encode("utf-8"))
+        if fsize > _HTML_PER_FILE_MAX or budget[0] + fsize > _IMG_TOTAL_MAX:
+            out.append({"name": name, "skipped": True, "reason": "too large to inline"})
+            continue
+        budget[0] += fsize
+        rec = {"name": name, "html": frag}
+        if interactive:
+            rec["interactive"] = True
+        out.append(rec)
+        norm_skip.add(_norm_fig_name(name))
     return out
 
 
@@ -782,14 +1107,31 @@ def _syn_first_sentence(t, n=220):
     return (m.group(0) if m else t)[:n]
 
 
+def _findings_list(s):
+    """A study's findings as a list, accepting both authored shapes.
+
+    v4 studies carry ``findings`` as a LIST of ``{statement, status, evidence}``.
+    Gap-analysis synthesis studies (e.g. mbp-06) carry it as a DICT
+    ``{entries: [...], summary: {...}}`` — a shape ``chain_derivation`` already
+    recognises. The report builder iterates findings as a list, so normalise the
+    dict shape to its ``entries`` here; anything else yields an empty list.
+    """
+    f = (s or {}).get("findings")
+    if isinstance(f, dict):
+        e = f.get("entries")
+        return e if isinstance(e, list) else []
+    return f if isinstance(f, list) else []
+
+
 def _syn_oneline(s):
     c = str(s.get("claim") or "").strip()
     if c:
         return _syn_first_sentence(c)
-    fs = s.get("findings") or []
+    fs = _findings_list(s)
     if fs:
         f0 = fs[0] or {}
-        return _syn_first_sentence(f0.get("summary") or f0.get("statement") or "")
+        return _syn_first_sentence(
+            f0.get("summary") or f0.get("statement") or f0.get("description") or "")
     return _syn_first_sentence(s.get("experiment") or s.get("objective") or s.get("question") or "")
 
 
@@ -822,7 +1164,7 @@ def _build_synthesis(inv, studies, spine):
         model_dependence = ("supported" in grades) and bool(grades & {"refuted", "qualified"})
         fnds = []
         for m in members:
-            for f in (m["_s"].get("findings") or [])[:3]:
+            for f in _findings_list(m["_s"])[:3]:
                 # evidence may be a plain string (a prose description) rather than
                 # a {observed, units} dict; guard before .get() so _build_synthesis
                 # doesn't crash the whole report on `'str' object has no attribute
@@ -870,7 +1212,7 @@ def _build_synthesis(inv, studies, spine):
                 "discriminating": (fps[0] if isinstance(fps, list) and fps else None),
             })
     for r in recs:
-        for f in (r["_s"].get("findings") or []):
+        for f in _findings_list(r["_s"]):
             if str((f or {}).get("status") or "").lower() in ("contradicts", "refutes", "partial"):
                 contradictions.append({
                     "kind": "finding-conflict", "topic": r["title"],
@@ -971,6 +1313,157 @@ def _build_synthesis(inv, studies, spine):
     return out
 
 
+def _build_discovery(ws_root, inv_slug: str) -> "dict | None":
+    """Run one discovery cycle and return a slim, renderable view of *what to do next*:
+    value-ranked opportunities, the productivity diagnosis, expert-gated study
+    suggestions, and drift. Degrades gracefully (returns ``None``) when the installed
+    viva_superpowers predates the discovery engine, so the report never breaks."""
+    try:
+        from discovery_engine import discover
+        from discovery_engine.projection import engine as de
+        _, inv_spec, studies = discover.load_cycle_inputs(ws_root, inv_slug)
+        cyc = cached_run_cycle(discover, inv_spec, studies)
+        clo = de.closure(cyc, inv_spec)
+        na = de.next_action(cyc, inv_spec)
+        opps = de.opportunities(cyc, inv_spec)
+        diag = de.diagnose(cyc, inv_spec)
+        frontier = de.frontier(cyc, inv_spec)
+        # How many frontier items actually BLOCK closure (unaddressed criteria,
+        # narrative gaps, open challenges) vs. are residual hardening/extensions.
+        # When closed this is 0 by construction, so the surfaces can say "closed —
+        # N residual (non-blocking)" rather than imply the open items are unfinished.
+        _blocking_kinds = getattr(de, "_CLOSURE_BLOCKING",
+                                  ("unaddressed_criterion", "narrative_gap", "open_challenge"))
+        closure_blocking = sum(1 for it in frontier if it.get("kind") in _blocking_kinds)
+        recs = cyc.get("validations") or []
+        census: dict = {}
+        for r in recs:
+            st = (r.get("result") or {}).get("execution_status")
+            census[st] = census.get(st, 0) + 1
+        return {
+            "closed": clo["closed"],
+            "frontier_size": clo["open_items"],
+            "closure_blocking": closure_blocking,
+            "next_action": ({"op": na["op"], "kind": na["kind"], "target": na["target"]}
+                            if na else None),
+            "opportunities": [{"source": o["source"], "action": o["action_type"],
+                               "score": o["value"]["score"], "impact": o["value"]["impact"],
+                               "enable": o["value"]["enable"], "question": o.get("question")}
+                              for o in opps[:10]],
+            "diagnosis": {"flags": [f["flag"] for f in diag["flags"]],
+                          "validator_pass_rate": diag["validator_pass_rate"]},
+            # the recommendation->action bridge (Decide surface): each next move + how
+            # it would be executed + its consequence class. None on an older engine.
+            "execution_plan": ([{"source": p["source"], "action": p["action_type"],
+                                 "score": p["score"], "consequence": p["consequence"],
+                                 "command": p["command"]}
+                                for p in de.execute_plan(cyc, inv_spec)[:8]]
+                               if hasattr(de, "execute_plan") else None),
+            "suggestions": [{"id": s.get("id"), "parent": s.get("parent_study"),
+                             "status": s.get("status"),
+                             "needs": (s.get("awaiting_expert") or [None])[0]}
+                            for s in (cyc.get("suggestions") or [])],
+            "validator_census": census,
+            "drift": {"divergences": sum(1 for i in frontier if i["kind"] == "divergence"),
+                      "stale_validations": len(
+                          de.stale_records(recs, inv_spec.get("validation_snapshot")))},
+        }
+    except Exception:
+        return None
+
+
+def build_generation_requests(ws_root, inv_slug: str) -> "dict | None":
+    """The typed GenerationRequest list the frontier emits for one investigation
+    (AI-drivable discovery cycle, Phase 1). Each request is a generative act the
+    cycle wants performed — propose_study / acquire_model / author_tests /
+    interpret_finding / resolve_decision / explain / visualize — carrying a gate
+    (auto|review) resolved from the investigation's ``discovery.gates``. Pure
+    read: the engine EMITS requests (a projection over the same opportunities the
+    discovery surface already builds); nothing is written here. Degrades to
+    ``None`` on an engine without the generation contract so the panel never breaks."""
+    try:
+        from discovery_engine import discover
+        from discovery_engine.projection import engine as de
+        from discovery_engine.phases.generation import GateConfig
+        from discovery_engine.phases.generation_emit import generation_requests
+    except Exception:
+        return None
+    try:
+        _, inv_spec, studies = discover.load_cycle_inputs(ws_root, inv_slug)
+        cyc = cached_run_cycle(discover, inv_spec, studies)
+        opps = de.opportunities(cyc, inv_spec)
+        gates = (inv_spec.get("discovery") or {}).get("gates") if isinstance(inv_spec, dict) else None
+        gc = (GateConfig(default=gates.get("default"), by_kind=gates.get("by_kind") or {})
+              if isinstance(gates, dict) else GateConfig())
+        reqs = generation_requests(opps, gates=gc, inv_spec=inv_spec)
+        by_kind: dict = {}
+        by_gate = {"auto": 0, "review": 0}
+        for r in reqs:
+            by_kind[r.kind] = by_kind.get(r.kind, 0) + 1
+            by_gate[r.gate] = by_gate.get(r.gate, 0) + 1
+        return {
+            "investigation": inv_slug,
+            "total": len(reqs),
+            "by_kind": by_kind,
+            "by_gate": by_gate,
+            "gates": {"default": gc.default, "by_kind": dict(gc.by_kind)},
+            "requests": [r.to_dict() for r in reqs],
+        }
+    except Exception:
+        return None
+
+
+def set_generation_gates(ws_root, inv_slug: str, *, preset: "str | None" = None,
+                         default: "str | None" = None,
+                         by_kind: "dict | None" = None) -> dict:
+    """Persist the investigation's generation-request GateConfig to
+    ``investigation.yaml`` under ``discovery.gates`` (comment-preserving, atomic).
+
+    ``preset`` (``free_run`` | ``all_gated`` | ``propose_review``) expands via the
+    engine's :class:`GateConfig`; otherwise ``default`` / ``by_kind`` are written as
+    given (validated against the engine's KINDS/GATES). Returns the written
+    ``{default, by_kind}``. Raises ``ValueError`` on an unknown preset / invalid
+    gate, ``FileNotFoundError`` if the investigation is absent."""
+    import ruamel.yaml
+    from io import StringIO
+    from discovery_engine.phases.generation import GATES, KINDS, GateConfig
+    from vivarium_workbench.lib.atomic_io import atomic_write_text
+    from vivarium_workbench.lib.workspace_paths import WorkspacePaths
+
+    if preset:
+        gc = GateConfig.preset(str(preset))          # raises ValueError on unknown
+        cfg = {"default": gc.default, "by_kind": dict(gc.by_kind)}
+    else:
+        cfg = {}
+        if default is not None:
+            if default not in GATES:
+                raise ValueError(f"default must be one of {GATES}")
+            cfg["default"] = default
+        bk = {}
+        for k, v in (by_kind or {}).items():
+            if k not in KINDS or v not in GATES:
+                raise ValueError(f"invalid gate {k!r}={v!r} (kinds={KINDS}, gates={GATES})")
+            bk[k] = v
+        cfg["by_kind"] = bk
+
+    inv_path = WorkspacePaths.load(Path(ws_root)).investigations / inv_slug / "investigation.yaml"
+    if not inv_path.exists():
+        raise FileNotFoundError(f"no investigation.yaml for {inv_slug!r}")
+    ry = ruamel.yaml.YAML()
+    ry.preserve_quotes = True
+    ry.width = 4096
+    doc = ry.load(inv_path.read_text(encoding="utf-8")) or ruamel.yaml.CommentedMap()
+    disc = doc.get("discovery")
+    if not isinstance(disc, dict):
+        disc = ruamel.yaml.CommentedMap()
+        doc["discovery"] = disc
+    disc["gates"] = cfg
+    buf = StringIO()
+    ry.dump(doc, buf)
+    atomic_write_text(inv_path, buf.getvalue())
+    return cfg
+
+
 def build_report_data(ws_root, inv_slug: str, *, loom_embed: "dict | None" = None) -> dict:
     """Assemble the pure report-data dict for one investigation from existing
     files only. Raises FileNotFoundError if the investigation is missing.
@@ -990,6 +1483,14 @@ def build_report_data(ws_root, inv_slug: str, *, loom_embed: "dict | None" = Non
 
     studies = []
     img_budget = [0]
+    # Env-worker hooks for rendering a declared ``local:`` viz on demand (see
+    # `_embed_local_viz_ondemand`), resolved ONCE for the whole investigation.
+    # `(None, None)` when the worker is unavailable → the on-demand pass no-ops.
+    try:
+        from vivarium_workbench.lib.viz_render import viz_render_hooks
+        _viz_hooks = viz_render_hooks(ws_root)
+    except Exception:  # noqa: BLE001
+        _viz_hooks = (None, None)
     # Read the member list via the shared helper so BOTH the pre-migration
     # `studies:` key and the post-migration `members:` key render — otherwise a
     # members-only investigation reports zero studies (the generated report's
@@ -1060,7 +1561,31 @@ def build_report_data(ws_root, inv_slug: str, *, loom_embed: "dict | None" = Non
             for v in (spec.get("visualizations") or [])
             if isinstance(v, dict) and str(v.get("address", "")).startswith("image:")
         }
-        figs.extend(_embed_html_figures(study_dir, img_budget, img_basenames))
+        # html:<relpath> figures embedded under their DECLARED name (so the richer
+        # declared name shows and no false "not present" placard is added); the
+        # consumed basenames are skipped in the directory glob below.
+        _htmla_figs, _htmla_consumed = _embed_html_addressed(
+            study_dir, spec.get("visualizations"), img_budget)
+        figs.extend(_htmla_figs)
+        # Report card (SIM vs EXPT): inline its verdict table + SVG charts, and
+        # skip the raw full-page report-card HTML in _embed_html_figures below (it
+        # otherwise renders as a height-collapsed iframe — only its header strip
+        # shows in a PDF). Emitted as display:primary so it leads the study.
+        _rc_fig = _embed_report_card(study_dir, img_budget)
+        _html_skip = set(img_basenames) | _htmla_consumed
+        if _rc_fig is not None:
+            figs.append(_rc_fig)
+            _rc_dir = _report_card_dir(study_dir)
+            if _rc_dir is not None:
+                _html_skip.update(p.name for p in _rc_dir.glob("*.html"))
+        figs.extend(_embed_html_figures(study_dir, img_budget, _html_skip))
+        # embed_visualizations[].url → resolve each workspace-root-absolute HTML file and inline
+        # it. These often live in a SHARED figures dir outside the study's own viz/charts (missed
+        # by the globs above), so the report dropped them silently though the study tab iframes
+        # them. Deduped against figures already embedded by name.
+        figs.extend(_embed_url_visualizations(
+            ws_root, spec.get("embed_visualizations"), img_budget,
+            {f.get("name") for f in figs if isinstance(f, dict)}))
         # Native Visualizations gallery — the declared visualizations[] rendered to
         # the latest run's .pbg/runs/<run>/viz.json (in-memory HTML, not committed
         # on disk). Modern studies render their RESULT figures here, so without this
@@ -1068,6 +1593,17 @@ def build_report_data(ws_root, inv_slug: str, *, loom_embed: "dict | None" = Non
         # embedded above (by display name).
         embedded_names = {f.get("name") for f in figs if isinstance(f, dict)}
         figs.extend(_embed_native_gallery_panels(ws_root, real_slug, img_budget, embedded_names))
+        # On-demand render of any declared `local:` viz still unmaterialized (no
+        # committed viz/*.html above, no run viz.json gallery) — rendered in memory
+        # via the viz class so a declared visualization is ALWAYS in the report
+        # rather than silently dropped. Dedup on names already embedded (success
+        # only, so a prior SKIP placard can still be replaced by a real render).
+        rendered_names = {f.get("name") for f in figs
+                          if isinstance(f, dict) and not f.get("skipped")}
+        figs.extend(_embed_local_viz_ondemand(
+            study_dir, spec.get("visualizations"), img_budget, rendered_names, _viz_hooks))
+        # Completeness backstop: every DECLARED visualization must be ACCOUNTED FOR.
+        figs.extend(_placard_unaccounted_viz(spec.get("visualizations"), figs))
         # Carry the declared `display:` intent (primary / mechanism) from
         # `visualizations[]` onto each embedded figure, so the report's figure-first
         # card can show the decisive figure (+ mechanism) and collapse the rest into
@@ -1112,7 +1648,7 @@ def build_report_data(ws_root, inv_slug: str, *, loom_embed: "dict | None" = Non
     except Exception:  # noqa: BLE001
         _synthesis["validation"] = {"items": [], "summary": {"total": 0, "by_kind": {}, "by_severity": {}}}
     # Also fold in the EXISTING report-readiness linter (report_views.build_report_lint
-    # → viva_superpowers.report_linter + the dashboard's composite-resolution,
+    # → discovery_engine.reporting.linter + the dashboard's composite-resolution,
     # readout-emit-plan, question/approach and visualization-gap checks). Same
     # deterministic infra the live report-lint endpoint uses — reused, not rebuilt.
     try:
@@ -1147,6 +1683,10 @@ def build_report_data(ws_root, inv_slug: str, *, loom_embed: "dict | None" = Non
         "at_a_glance": inv.get("at_a_glance"),
         "acceptance_criteria": inv.get("acceptance_criteria"),
         "spine": spine,
+        # The discovery engine's live "what to do next" view (value-ranked
+        # opportunities, diagnosis, expert-gated study suggestions, drift). None when
+        # the installed viva_superpowers predates the engine — renders as a no-op.
+        "discovery": _build_discovery(ws_root, inv_slug),
         # Deterministic cross-study synthesis (claim-evidence map, stage-grouped
         # integrated findings, contradictions, continuity, roadmap, figure ranking,
         # run-status/evidence/claim separation) — the finding-first report layer.
@@ -1223,6 +1763,29 @@ def render_html(data: dict, plotly_js: "str | None" = None) -> str:
     payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
     title = f"{data.get('title', 'Investigation')} — report"
     html = tpl.replace("__TITLE__", _h(title)).replace("__DATA__", payload)
+    # Inline the shared inline-feedback engine (single source:
+    # static/study-feedback.js) so the downloaded report stays self-contained,
+    # plus the meta it needs to route/export the canonical feedback YAML.
+    fb_meta = json.dumps(
+        {"investigation": data.get("slug", ""), "title": data.get("title", "")},
+        ensure_ascii=False,
+    ).replace("<", "\\u003c")
+    html = html.replace("__FEEDBACK_META__", fb_meta)
+    try:
+        from vivarium_workbench.lib.static_serving import STATIC_DIR
+        fb_js = (STATIC_DIR / "study-feedback.js").read_text(encoding="utf-8")
+    except Exception:
+        fb_js = ""
+    if fb_js:
+        # The report is self-contained and offline — strip the only network code
+        # (the live Save-to-workspace block) so the bundle has no fetch()/"/api/".
+        fb_js = re.sub(
+            r"//\s*>>> FB_LIVE_SAVE.*?//\s*<<< FB_LIVE_SAVE",
+            "function saveToWorkspace(){}",
+            fb_js,
+            flags=re.S,
+        )
+    html = html.replace("__FEEDBACK_JS__", fb_js.replace("</script", "<\\/script"))
     pj = plotly_js or ""
     if pj:
         # a Plotly bundle can contain the literal "</script>" inside a string;

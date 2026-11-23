@@ -30,6 +30,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from vivarium_workbench.lib import github_auth
 from vivarium_workbench.lib.env_compat import get_env, home_or_tmp_default
 
 # Long timeout — a ``uv sync`` on a v2ecoli-scale repo is minutes, a different cost
@@ -52,6 +53,28 @@ class MaterializationError(Exception):
     def __init__(self, message: str, *, tail: str = ""):
         super().__init__(message)
         self.tail = tail
+
+
+# What git prints, with prompts off (as uv runs it), when GitHub asks for a credential it does not
+# have: either none reached it, or GitHub answered 401 to the one it sent. Real GitHub, probed
+# 2026-11-12: the same line with no header and with a bogus-token header, so the message is chosen
+# from whether `materialize` handed git a credential, not from git's text. Matched on the github.com
+# host only: the credential is scoped to it, so another host's line is not ours to explain. The toast
+# headlines the message and scrolls the tail, where this line sits under the download list.
+_GITHUB_NEEDS_CREDENTIAL = "could not read Username for 'https://github.com'"
+_NO_CREDENTIAL = (
+    "environment build failed: the workbench has no GitHub sign-in or token to give git for a private "
+    "dependency. Sign in with GitHub, or have the operator set VIVARIUM_WORKBENCH_GH_TOKEN (if it is "
+    "set, GitHub rejected it or could not be reached to check it)")
+_CREDENTIAL_REFUSED = (
+    "environment build failed: GitHub refused the workbench's credential for a private git dependency "
+    "(the token is expired, revoked or invalid): sign in again, or replace VIVARIUM_WORKBENCH_GH_TOKEN")
+
+
+def _build_failed_message(output: str, *, credential_given: bool) -> str:
+    if _GITHUB_NEEDS_CREDENTIAL not in output:
+        return "environment build failed"
+    return _CREDENTIAL_REFUSED if credential_given else _NO_CREDENTIAL
 
 
 def store_root() -> Path:
@@ -151,8 +174,13 @@ def materialize(source: Path, *, timeout: float = _DEFAULT_TIMEOUT_S) -> str:
     # that store_root()'s own writable-temp-dir fallback doesn't cover on its
     # own. Keep uv's download cache under the same store root so it inherits
     # the same fallback.
+    # git_https_env: a workspace can pin a PRIVATE git dependency (sms-ecoli pins
+    # the private v2ecoli); uv runs git with prompts disabled and the container has
+    # no credential helper, so the signed-in GitHub session must reach it here.
+    git_env = github_auth.git_https_env()
     env = dict(
         os.environ,
+        **git_env,
         UV_PROJECT_ENVIRONMENT=str(venv_dir),
         UV_CACHE_DIR=str(store_root() / ".uv-cache"),
     )
@@ -171,8 +199,11 @@ def materialize(source: Path, *, timeout: float = _DEFAULT_TIMEOUT_S) -> str:
         raise MaterializationError("uv not found on PATH", tail="") from e
 
     if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or "")[-2000:]
-        raise MaterializationError("environment build failed", tail=tail)
+        output = proc.stderr or proc.stdout or ""
+        # The tail goes to the browser: scrub the credential handed to git above.
+        tail = github_auth.mask_token(output[-2000:])
+        raise MaterializationError(
+            _build_failed_message(output, credential_given=bool(git_env)), tail=tail)
 
     py = _venv_python(venv_dir)
     if py is None:

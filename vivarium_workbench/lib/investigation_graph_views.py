@@ -20,13 +20,17 @@ from investigation_contracts import validate_chain
 # report-card verdicts (mirrors report_views._PRE_EVAL_STATUSES).
 _PRE_EVAL_STATUSES = frozenset({"build", "planned", "implementation", "design", "pending", ""})
 
+# The only execution_status that satisfies a downstream study's input dependency.
+# Everything else (planned, running, proposed, failed, parked) means the upstream
+# has not finished, so a study that reads "Completed" while an upstream is in one
+# of those states is only provisionally complete (see upstream_incomplete below).
+_COMPLETE_EXECUTION = frozenset({"completed"})
+
 # Two-axis ontology derivation (execution_status × verdict) + edge-relation
 # typing live in the shared study_ontology module so this graph builder and the
 # study-card detail serializer (report_views) can never drift.
 from vivarium_workbench.lib.study_ontology import (  # noqa: E402
     canon_relation as _canon_relation,
-    derive_execution_status as _derive_execution_status,
-    derive_verdict as _derive_verdict,
 )
 
 
@@ -117,7 +121,7 @@ def build_investigation_graph(ws_root: Path, inv_slug: str) -> tuple[dict, int]:
         # parent_relations). Carries the real leads-to/alternative-to/refutes/
         # precedes typing instead of only the synthesized input/prerequisite rel.
         try:
-            from viva_superpowers.relations import study_relations as _sr
+            from discovery_engine.projection.relations import study_relations as _sr
             _rels = _sr(study_spec)
         except Exception:  # noqa: BLE001
             _rels = [r for r in (study_spec.get("parent_relations") or []) if isinstance(r, dict)]
@@ -132,7 +136,7 @@ def build_investigation_graph(ws_root: Path, inv_slug: str) -> tuple[dict, int]:
         # the rail never disagree. The frontend prefers this over its own
         # status-fallback derivation (`s.confidence || …`). Derive-only; optional.
         try:
-            from viva_superpowers.study_verdict import derive_confidence as _dc
+            from discovery_engine.study.verdict import derive_confidence as _dc
             _node["confidence"] = _dc(study_spec)
         except Exception:  # noqa: BLE001 — viva_superpowers optional; frontend falls back
             pass
@@ -141,10 +145,18 @@ def build_investigation_graph(ws_root: Path, inv_slug: str) -> tuple[dict, int]:
         # Progress pill; the verdict (what the evidence supports) is only set when
         # authored or derivable, so an unmarked study shows "pending". Authored
         # fields win over derivation.
-        _node["execution_status"] = _derive_execution_status(study_spec, _node_status)
-        _verdict = _derive_verdict(study_spec)
-        if _verdict:
-            _node["verdict"] = _verdict
+        try:
+            from vivarium_workbench.lib.investigation_status import study_run_rows  # noqa: PLC0415
+            _rows = study_run_rows(ws_root, slug, study_spec, wp)
+        except Exception:  # noqa: BLE001
+            _rows = None
+        # Two-axis node fields (execution_status with the parked override, verdict with the
+        # synthesis seed, and kind) come from the SHARED helper so the DAG CARDS — which render
+        # from the detail payload, a different builder — derive these identically and never
+        # diverge again (the split that produced parked-as-pending and synthesis "Completed ·
+        # pending"). build_iset_detail calls the same helper.
+        from vivarium_workbench.lib.study_ontology import two_axis_node_fields  # noqa: PLC0415
+        _node.update(two_axis_node_fields(study_spec, _node_status, _rows))
         if study_spec.get("evidence_tier"):
             _node["evidence_tier"] = study_spec["evidence_tier"]
         studies_out.append(_node)
@@ -201,6 +213,33 @@ def build_investigation_graph(ws_root: Path, inv_slug: str) -> tuple[dict, int]:
         chain["derived"] = derived
         chains[slug] = chain
 
+    # DAG-aware completion: a study's execution badge ("Completed") reflects only
+    # whether THAT study's own run finished — it ignores the dependency graph. So a
+    # downstream study can read "Completed" while the member studies it takes its
+    # inputs FROM are still Planned/Running (the badge and the "builds on" edges
+    # disagree). Flag each node with the upstream member studies — along its
+    # incoming input/prerequisite edges — that are not themselves completed, so the
+    # UI can mark such a node provisional instead of cleanly done. Honesty signal,
+    # derive-only; the frontend may ignore it.
+    _status_by_id = {n["id"]: str(n.get("execution_status") or "").strip().lower()
+                     for n in studies_out}
+    _incoming: dict[str, list[str]] = {}
+    for _e in study_edges:
+        _incoming.setdefault(_e["target"], []).append(_e["source"])
+    for _n in studies_out:
+        _ups = [src for src in _incoming.get(_n["id"], [])
+                if _status_by_id.get(src, "") not in _COMPLETE_EXECUTION]
+        if _ups:
+            # Deduplicate, preserve first-seen order, strip the "study/" id prefix.
+            _seen: set[str] = set()
+            _slugs = []
+            for src in _ups:
+                s = src.split("/", 1)[-1]
+                if s not in _seen:
+                    _seen.add(s)
+                    _slugs.append(s)
+            _n["upstream_incomplete"] = _slugs
+
     return {"investigation": inv_slug, "studies": studies_out,
             "study_edges": study_edges, "chains": chains}, 200
 
@@ -243,8 +282,8 @@ def build_argument_overlay(ws_root, inv_slug, *, derive_fn=None, narrate_fn=None
 
     if derive_fn is None or narrate_fn is None or audit_fn is None:
         try:
-            from viva_superpowers.argument_store import derive_argument
-            from viva_superpowers.narrative import audit as _audit, narrate as _narrate
+            from discovery_engine.projection.argument import derive_argument
+            from discovery_engine.projection.narrative import audit as _audit, narrate as _narrate
         except Exception:  # noqa: BLE001 — derivation layer absent: degrade, never 500
             return _empty_argument_overlay(inv_slug)
         derive_fn = derive_fn or derive_argument
@@ -276,11 +315,11 @@ def build_argument_overlay(ws_root, inv_slug, *, derive_fn=None, narrate_fn=None
         return _empty_argument_overlay(inv_slug)
 
     # Synthesis spine (Plan-progress) + unified open calls (Decisions). Tolerant:
-    # if viva_superpowers.synthesis isn't importable the UI just omits them.
+    # if discovery_engine.projection.synthesis isn't importable the UI just omits them.
     gates: list = []
     decisions: list = []
     try:
-        from viva_superpowers.synthesis import open_calls, synthesize_gates
+        from discovery_engine.projection.synthesis import open_calls, synthesize_gates
         gates = synthesize_gates(spec, graph.get("claims", {}))
         decisions = open_calls(spec, graph.get("claims", {}), gaps)
     except Exception:  # noqa: BLE001

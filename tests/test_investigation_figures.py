@@ -313,3 +313,65 @@ def test_figures_zip_index_is_navigable_gallery(tmp_path):
     local = {r for r in refs if not r.startswith("http")}
     assert local and local <= names
     assert 'href="html-01/mass.html" download' in idx  # per-figure download link
+
+
+def test_build_figures_gallery_page_embeds_figures_inline(tmp_path):
+    """The standalone gallery (open-figures-in-browser) returns a self-contained
+    HTML page with every figure embedded as a data: URI — no external file refs."""
+    html = figs.build_figures_gallery_page(_make_ws(tmp_path), "inv")
+    assert html is not None
+    assert html.lstrip().lower().startswith("<!doctype html>")
+    # declared figures are inlined as data: URIs (not relative in-zip paths), so
+    # the page stands alone with no external requests
+    assert "data:image/svg+xml;base64," in html
+    assert 'src="data:' in html and "/studies/" not in html  # nothing links to a file path
+    # the gallery names the investigation and groups by study
+    assert "inv" in html
+    assert "fig-07" in html and "fig-99" in html
+
+
+def test_build_figures_gallery_page_none_without_figures(tmp_path):
+    """No figures → None (the route turns this into a 404), never a broken page."""
+    inv = {"name": "empty", "title": "Empty", "studies": []}
+    _write(tmp_path / "investigations" / "empty" / "investigation.yaml",
+           __import__("yaml").safe_dump(inv))
+    assert figs.build_figures_gallery_page(tmp_path, "empty") is None
+
+
+def test_gallery_has_download_zip_button(tmp_path):
+    """The standalone gallery carries a top 'download figures (zip)' control that
+    builds a .zip of every figure client-side from the inlined data: URIs — so the
+    download actually contains the figures (the old 'download HTML' serialized the
+    DOM and shipped a figure-less page)."""
+    html = figs.build_figures_gallery_page(_make_ws(tmp_path), "inv")
+    assert html is not None
+    assert 'id="dl-zip-btn"' in html and "__dlFiguresZip" in html and "JSZip" in html
+    # it FETCHES each figure's src (so it works for both inlined data: URIs in the live
+    # standalone gallery AND relative files in the read-only snapshot), and bundles a
+    # browsable index.html — not a figure-less DOM dump.
+    assert "fetch(it.src)" in html and "index.html" in html
+    assert "__dlPageHtml" not in html  # the old figure-less "download HTML" is gone
+
+def test_gallery_page_includes_native_gallery_html_not_only_declared(tmp_path):
+    """Regression: an investigation whose figures are committed interactive HTML
+    under a study's ``viz/`` (NOT declared as ``visualizations:``) previously
+    rendered an EMPTY gallery -> ``build_figures_gallery_page`` returned None ->
+    ``/figures.html`` 404'd "no figures", even though ``/figures.zip`` shipped
+    them. The gallery must now use the same sources as the zip (native-gallery
+    outputs), so "open figures in browser" works wherever the zip does."""
+    inv = {"name": "inv2", "title": "Inv2", "studies": ["s1"]}
+    _write(tmp_path / "investigations" / "inv2" / "investigation.yaml", yaml.safe_dump(inv))
+    # A study with NO declared visualizations[] — just a committed viz/ HTML panel.
+    _write(tmp_path / "studies" / "s1" / "study.yaml",
+           yaml.safe_dump({"name": "s1", "title": "Study One"}))
+    _write(tmp_path / "studies" / "s1" / "viz" / "community-redundancy.html",
+           "<html><body>interactive chart</body></html>")
+    ws = tmp_path
+
+    # The declared-only collector sees nothing (this is what the old gallery used).
+    assert (figs.build_investigation_figures(ws, "inv2").get("files") or []) == []
+    # ...but the gallery page AND the zip both include the native-gallery HTML now.
+    page = figs.build_figures_gallery_page(ws, "inv2")
+    assert page is not None, "gallery page must not be None when viz/ HTML figures exist"
+    assert "data:text/html;base64," in page, "the interactive HTML figure must be inlined"
+    assert figs.build_figures_zip(ws, "inv2") is not None

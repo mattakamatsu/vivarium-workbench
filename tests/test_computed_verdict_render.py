@@ -78,8 +78,7 @@ def test_computed_gate_verdict_passed_matches_server_condition_satisfied(
     """The computed verdict 'passed' MUST equal server._condition_satisfied
     tests-passed branch: counts['fail']==0 and counts['pass']>0."""
     from vivarium_workbench.lib.study_spec import load_study_detail_spec as _study_detail_spec
-    from viva_superpowers import study_status
-
+    from discovery_engine.study import status as study_status
     spec = _study_detail_spec(ws_with_passing_study, "my-study")
     # Verify the server predicate agrees
     counts = study_status.count_test_outcomes(spec, spec.get("runs"))
@@ -128,7 +127,7 @@ def test_computed_gate_verdict_does_not_modify_gate_status(ws_with_passing_study
 
 def test_roll_up_acceptance_all_pass_returns_passing():
     """Pure data-path: all criteria passing → verdict_status=='passing'."""
-    from viva_superpowers.investigation_status import roll_up_acceptance
+    from discovery_engine.investigation.status import roll_up_acceptance
 
     inv_spec = {
         "name": "my-inv",
@@ -152,7 +151,7 @@ def test_roll_up_acceptance_all_pass_returns_passing():
 
 
 def test_roll_up_acceptance_fail_returns_failing():
-    from viva_superpowers.investigation_status import roll_up_acceptance
+    from discovery_engine.investigation.status import roll_up_acceptance
 
     inv_spec = {
         "name": "my-inv",
@@ -169,7 +168,7 @@ def test_roll_up_acceptance_fail_returns_failing():
 
 
 def test_roll_up_acceptance_criteria_fields():
-    from viva_superpowers.investigation_status import roll_up_acceptance
+    from discovery_engine.investigation.status import roll_up_acceptance
 
     inv_spec = {
         "name": "my-inv",
@@ -191,7 +190,7 @@ def test_roll_up_acceptance_criteria_fields():
 # /api/investigation/<name> carries computed_acceptance
 # ---------------------------------------------------------------------------
 
-def test_iset_detail_carries_computed_acceptance(tmp_path, dashboard_client):
+def test_iset_detail_carries_computed_acceptance(tmp_path, inproc_client):
     """End-to-end: GET /api/investigation/<name> must include computed_acceptance."""
     ws = tmp_path / "ws"
     # Use nested investigation/studies layout for study_dir resolution
@@ -216,7 +215,7 @@ def test_iset_detail_carries_computed_acceptance(tmp_path, dashboard_client):
         "acceptance_criteria": [{"study": "s1", "behavior": "beh-a"}],
     }))
 
-    client = dashboard_client(ws)
+    client = inproc_client(ws)
     resp = client.get("/api/investigation/my-inv")
     assert resp.status_code == 200
     data = resp.json()

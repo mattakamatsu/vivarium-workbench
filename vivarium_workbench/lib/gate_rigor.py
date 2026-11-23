@@ -19,7 +19,7 @@ ledger::
 so a report can say "pins 2/2 · acceptance 1/2 · expected-fail behaved 1/1"
 instead of one conflated "gate: passed".
 
-Every public function here DELEGATES to ``viva_superpowers.study_verdict``
+Every public function here DELEGATES to ``discovery_engine.study.verdict``
 when the corresponding function is importable (i.e. once #285 lands in the
 installed viva-superpowers), and otherwise mirrors the same classification
 locally from the spec fields — expected-fail markers checked FIRST so a
@@ -33,23 +33,34 @@ GATE_CLASSES = ("regression_pin", "acceptance_criterion")
 
 
 def _outcomes_by_test(spec: dict) -> dict:
-    """Merge per-run ``outcomes`` keyed by test name; a ``canonical`` run wins.
+    """Merge per-run graded outcomes keyed by test name; a ``canonical`` run wins.
 
     Mirrors ``behavior_test_card._outcomes_by_test`` (duplicated here rather
     than imported so ``behavior_test_card`` can import this module without a
-    cycle).
+    cycle). Prefers each run's ``computed_outcomes[T]`` over authored
+    ``outcomes[T]`` — the same precedence as the engine's
+    ``canonical_graded_outcomes`` — so a CLI-graded study (grades in
+    ``computed_outcomes``) agrees with the gate instead of rendering PENDING.
     """
     merged: dict = {}
     for run in (spec.get("runs") or []) if isinstance(spec, dict) else []:
         if not isinstance(run, dict):
             continue
-        oc = run.get("outcomes")
-        if not isinstance(oc, dict):
+        per_run: dict = {}
+        authored = run.get("outcomes")
+        if isinstance(authored, dict):
+            for tname, o in authored.items():
+                per_run[tname] = o if isinstance(o, dict) else {}
+        computed = run.get("computed_outcomes")
+        if isinstance(computed, dict):
+            for tname, o in computed.items():  # computed wins over authored
+                per_run[tname] = o if isinstance(o, dict) else {}
+        if not per_run:
             continue
         canonical = bool(run.get("canonical"))
-        for tname, o in oc.items():
+        for tname, o in per_run.items():
             if canonical or tname not in merged:
-                merged[tname] = o if isinstance(o, dict) else {}
+                merged[tname] = o
     return merged
 
 
@@ -61,7 +72,7 @@ def is_expected_fail(test) -> bool:
     ``control: negative``. Delegates to viva_superpowers when available.
     """
     try:
-        from viva_superpowers.study_verdict import is_expected_fail as _ief
+        from discovery_engine.study.verdict import is_expected_fail as _ief
     except ImportError:
         pass  # local mirror below — can delegate once viva-superpowers #285 lands
     else:
@@ -105,7 +116,7 @@ def classify_gates(spec: dict) -> dict:
     viva_superpowers when available.
     """
     try:
-        from viva_superpowers.study_verdict import classify_gates as _cg
+        from discovery_engine.study.verdict import classify_gates as _cg
     except ImportError:
         pass  # local mirror below — can delegate once viva-superpowers #285 lands
     else:
@@ -164,12 +175,12 @@ def verdict_count_split(spec: dict) -> dict:
     ``behaved`` counts expected-fail controls whose canonical result IS
     ``FAIL`` (the control failed exactly as designed). ``label`` is the
     compact human string, e.g. ``"pins 2/2 · acceptance 1/2 · expected-fail
-    behaved 1/1"``. Delegates to ``viva_superpowers.study_verdict`` when its
+    behaved 1/1"``. Delegates to ``discovery_engine.study.verdict`` when its
     ``verdict_count_split`` is importable; otherwise mirrors the same buckets
     locally (can delegate fully once viva-superpowers #285 lands).
     """
     try:
-        from viva_superpowers.study_verdict import verdict_count_split as _vcs
+        from discovery_engine.study.verdict import verdict_count_split as _vcs
     except ImportError:
         pass  # local mirror below — can delegate once viva-superpowers #285 lands
     else:

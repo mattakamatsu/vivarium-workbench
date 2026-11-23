@@ -6,6 +6,7 @@ suite runs on — so macOS locally and Linux in CI both cover the fd-passing +
 framing transport (spec §2, platform support).
 """
 import socket
+import sys # C.M. The system needs to be checked for Windows.
 from pathlib import Path
 
 import pytest
@@ -64,7 +65,8 @@ def test_close_is_clean_and_idempotent(tmp_path):
     assert not w.alive()
     w.close()  # idempotent
 
-
+# C.M.: This test only makes sense for Unix-type systems so should be skipped on Windows.
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGSTOP does not exist on Windows")
 def test_timeout_surfaces_as_unavailable(tmp_path):
     """A worker that never replies must raise, not hang, once the timeout elapses."""
     w = EnvWorker(tmp_path, timeout=0.5)
@@ -80,7 +82,8 @@ def test_timeout_surfaces_as_unavailable(tmp_path):
         w._proc.kill()
         w.close()
 
-
+# C.M.: The socketpair test does not apply to Windows, so the test should be skipped then.
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows uses the dial-back transport")
 def test_transport_is_socketpair_no_filesystem(tmp_path):
     """The channel is a socketpair (spec §5) — no named UDS path to leak/limit."""
     w = EnvWorker(tmp_path)
@@ -431,6 +434,25 @@ def test_discover_composites_returns_generator_entries():
     assert key is not None, gens
     entry = gens[key]
     assert "default_n_steps" in entry and "visualizations" in entry
+
+
+@pytest.mark.skipif(not _FIXTURE.is_dir(), reason="fixture workspace not present")
+def test_discover_composites_does_not_execute_generator_bodies(tmp_path, monkeypatch):
+    """Regression for #1574: a read-only composite listing must never run a
+    generator's BODY. The fixture's ``side_effect_probe`` generator writes a
+    sentinel file when its body runs (as v2ecoli's ``parca_prep`` kicks off a
+    full ParCa — ~163s, ~4.5 GB of untracked files — inside its body). Listing
+    composites must not build the document, so the sentinel must not appear."""
+    pytest.importorskip("viva_superpowers")
+    sentinel = tmp_path / "generator_body_ran.sentinel"
+    monkeypatch.setenv("VWB_TEST_DISCOVER_SENTINEL", str(sentinel))
+    with EnvWorker(_FIXTURE.resolve()) as w:
+        gens = w.call("discover_composites")["generators"]
+    # The generator is still enumerated (the listing stays functional) ...
+    assert any(g.endswith("composites.side_effect_probe") for g in gens), gens
+    # ... but its body was never called, so no side effect on disk.
+    assert not sentinel.exists(), (
+        "composite listing executed a generator body (side effect) — #1574")
 
 
 @pytest.mark.skipif(not _FIXTURE.is_dir(), reason="fixture workspace not present")

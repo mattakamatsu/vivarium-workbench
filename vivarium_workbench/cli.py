@@ -9,9 +9,13 @@ import sys
 import time
 import warnings
 from pathlib import Path
+from typing import TYPE_CHECKING, Sequence
 
 import yaml
 import psutil
+
+if TYPE_CHECKING:
+    from vivarium_workbench.lib.backends.provider import Command
 
 
 def _pick_free_port() -> int:
@@ -60,12 +64,28 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     backend_url = getattr(args, "backend_base_url", None)
     if backend_url:
-        from vivarium_workbench.lib.sms_api_client import normalize_backend_base_url
+        from vivarium_workbench.lib.backend_config import normalize_backend_base_url
         try:
             args.backend_base_url = normalize_backend_base_url(backend_url)
         except ValueError as e:
             print(f"ERROR: --backend-base-url: {e}", file=sys.stderr)
             return 2
+
+    from vivarium_workbench.lib.backend_config import BackendConfigError
+    from vivarium_workbench.lib.backends import config as backend_cfg
+    from vivarium_workbench.lib.env_worker_launcher import check_worker_config
+    try:
+        backend_cfg.check_config(getattr(args, "backend_base_url", None))
+        # Hosted env workers asked for but no provider supplies them: refuse BEFORE the render, the server-info
+        # write and detaching, so the operator sees why and nothing is left behind. serve_fastapi checks again
+        # (direct callers; the "env workers: PROXY ..." log line once logging is configured). No network call.
+        check_worker_config()
+    except BackendConfigError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    except ImportError as e:  # an installed but broken backend plugin: say so, never a bare traceback
+        print(f"ERROR: the backend plugin failed to load: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
 
     if getattr(args, "detach", False):
         return _serve_detached(workspace, args)
@@ -135,7 +155,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     def _unregister():
         try:
-            from viva_superpowers import workspace_catalog
+            from discovery_engine.integration import workspace_catalog
             workspace_catalog.unregister_server(workspace)
         except Exception:
             pass
@@ -154,7 +174,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     # non-fatal — the dashboard still works, it just won't appear in other
     # dashboards' switchers.
     try:
-        from viva_superpowers import workspace_catalog
+        from discovery_engine.integration import workspace_catalog
         ws_name = _workspace_name(workspace)
         # Ensure this workspace appears in OTHER dashboards' switchers.
         # add() is idempotent; safe to call on every boot.
@@ -184,7 +204,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     # Boot the FastAPI app under uvicorn (the migration's typed seam is now the
     # served entrypoint; the legacy stdlib server.serve path is retired).
     from vivarium_workbench.lib.startup import serve_fastapi
-    return serve_fastapi(workspace=workspace, port=port, host=host, base_path=base_path)
+    return serve_fastapi(workspace=workspace, port=port, host=host, base_path=base_path,
+                         idle_timeout_minutes=getattr(args, "idle_timeout", None))
 
 
 def migrate_investigations_to_studies(ws_root: Path, dry_run: bool = False) -> dict:
@@ -408,6 +429,17 @@ def cmd_runs(args) -> int:
     return 0
 
 
+def cmd_render_viz(args) -> int:
+    from vivarium_workbench.lib.viz_build import render_one
+    res = render_one(Path(args.workspace).resolve(), args.slug, args.viz)
+    if args.json:
+        print(json.dumps(res, indent=2, default=str))
+    else:
+        print(("rendered " if res["ok"] else "FAILED: ") + str(res.get("chart") or "")
+              + ("" if res["ok"] else " - " + str(res.get("detail"))))
+    return 0 if res["ok"] else 1
+
+
 def cmd_status(args) -> int:
     from vivarium_workbench.lib import cli_runs
     _db, row = cli_runs.find_run(Path(args.workspace).resolve(), args.run_id)
@@ -525,45 +557,6 @@ def _load_manifest(source: str) -> dict:
     if source.startswith("file://"):
         source = source[len("file://"):]
     return json.loads(Path(source).read_text())
-
-
-def cmd_run_remote(args: argparse.Namespace) -> int:
-    """CLI handler for the run-remote subcommand.
-
-    Validates the workspace git tree is clean and pushed, exports the named
-    composite to a .pbg document, submits it to sms-api, polls until
-    completion, and lands results.zip in the workspace.
-    """
-    from vivarium_workbench.lib.remote_run import run_remote
-    from vivarium_workbench.lib.sms_api_client import SmsApiClient, SmsApiError
-    from vivarium_workbench.lib.workspace_deps_views import _sms_api_base
-
-    workspace = Path(args.workspace).resolve()
-    if not (workspace / "workspace.yaml").is_file():
-        print(f"ERROR: not a workspace (no workspace.yaml): {workspace}", file=sys.stderr)
-        return 2
-
-    base_url = getattr(args, "sms_api_url", None) or _sms_api_base()
-    client = SmsApiClient(base_url)
-
-    dest = Path(args.dest) if getattr(args, "dest", None) else None
-
-    try:
-        results = run_remote(
-            workspace,
-            args.composite,
-            client=client,
-            poll_interval=getattr(args, "poll_interval", 10.0),
-            dest=dest,
-        )
-        print(f"Done. Results: {results}")
-        return 0
-    except RuntimeError as e:
-        print(f"ERROR: {e}", file=sys.stderr)
-        return 1
-    except SmsApiError as e:
-        print(f"ERROR (sms-api): {e}", file=sys.stderr)
-        return 1
 
 
 def cmd_sync(args) -> int:
@@ -693,6 +686,46 @@ def cmd_gen_readme(args: argparse.Namespace) -> int:
     from vivarium_workbench.gen_readme import generate
 
     return generate(ws, check=args.check, readme=args.readme)
+
+
+def cmd_compose_entry(args: argparse.Namespace) -> int:
+    """The compose-api registry entry for this workspace (stdout, to paste under ``entries:`` in compose-api's
+    manifest.yaml, indented to fit), derived from the workspace; what stands in its way or needs a person goes to stderr. With
+    ``--check`` it reports how the registry's existing entry differs from the workspace instead. Exits 1 on an
+    error finding, 2 when the arguments cannot be used."""
+    import json
+    import textwrap
+
+    import yaml
+
+    from vivarium_workbench.lib import compose_entry as ce
+
+    ws = Path(args.workspace).resolve()
+    if not (ws / "workspace.yaml").is_file():
+        print(f"error: not a workspace (no workspace.yaml): {ws}", file=sys.stderr)
+        return 2
+    if args.check and not args.registry:
+        print("error: --check needs --registry (a compose-api base URL, a JSON list of entries, or manifest.yaml)",
+              file=sys.stderr)
+        return 2
+    try:
+        registry = ce.load_registry(args.registry) if args.registry else None
+    except (OSError, ValueError, KeyError) as e:
+        print(f"error: cannot read the registry {args.registry!r}: {e}", file=sys.stderr)
+        return 2
+    derived = ce.derive(ws, level=args.level, registry=registry, evidence=args.evidence or (), check_only=args.check)
+    findings = list(derived.findings)
+    if args.check and registry is not None:
+        findings += ce.check(derived, registry)
+    if args.json:
+        print(json.dumps({"entry": derived.entry, "module_roots": derived.roots,
+                          "findings": [vars(f) for f in findings]}, indent=2))
+    else:
+        if derived.entry is not None and not args.check:
+            print(textwrap.indent(yaml.safe_dump([derived.entry], sort_keys=False, width=118), "  "), end="")
+        for f in findings:
+            print(f"{f.severity}: {f.code}: {f.message}", file=sys.stderr)
+    return 1 if any(f.severity == "error" for f in findings) else 0
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
@@ -943,12 +976,12 @@ def cmd_add_dashboard(args: argparse.Namespace) -> int:
 
 def cmd_scaffold_workspace(args: argparse.Namespace) -> int:
     """Scaffold a new process-bigraph workspace (bootstrap — runs before any
-    server exists). Wraps ``viva_superpowers.scaffold`` (Phase 2.1i rewire-
+    server exists). Wraps ``discovery_engine.integration.scaffold`` (Phase 2.1i rewire-
     first: the plugin still owns the scaffold payload; only the caller — the
-    ``/viva-workspace`` skill — moves from ``python -m viva_superpowers.scaffold``
+    ``/viva-workspace`` skill — moves from ``python -m discovery_engine.integration.scaffold``
     to this ``vwb`` verb. The module move is 2.1k)."""
     try:
-        from viva_superpowers import scaffold
+        from discovery_engine.integration import scaffold
     except ImportError as e:  # noqa: BLE001
         print(f"error: workspace scaffolding requires viva_superpowers: {e}", file=sys.stderr)
         return 1
@@ -975,10 +1008,10 @@ def cmd_scaffold_workspace(args: argparse.Namespace) -> int:
 def cmd_catalog_add(args: argparse.Namespace) -> int:
     """Register a workspace in ``~/.pbg/workspaces.json`` so it appears in the
     dashboard's workspace switcher (idempotent). Wraps
-    ``viva_superpowers.workspace_catalog.add`` — the same call ``vwb serve``
+    ``discovery_engine.integration.workspace_catalog.add`` — the same call ``vwb serve``
     already makes on boot (Phase 2.1i rewire-first)."""
     try:
-        from viva_superpowers import workspace_catalog
+        from discovery_engine.integration import workspace_catalog
     except ImportError as e:  # noqa: BLE001
         print(f"error: catalog registration requires viva_superpowers: {e}", file=sys.stderr)
         return 1
@@ -998,11 +1031,11 @@ def cmd_catalog_add(args: argparse.Namespace) -> int:
 def cmd_scaffold_investigation(args: argparse.Namespace) -> int:
     """Scaffold an investigation + one skeleton study per composite generator
     (the ``investigation-from-wrapper`` bootstrap). Wraps
-    ``viva_superpowers.scaffold.scaffold_investigation_from_wrapper`` (Phase
-    2.1k step 0 — completes the ``/viva-expert`` rewire; the plugin still owns
+    ``discovery_engine.integration.scaffold.scaffold_investigation_from_wrapper`` (Phase
+    2.1k step 0 — completes the ``/viva:model`` rewire; the plugin still owns
     the scaffold payload, only the caller moves)."""
     try:
-        from viva_superpowers import scaffold
+        from discovery_engine.integration import scaffold
     except ImportError as e:  # noqa: BLE001
         print(f"error: investigation scaffolding requires viva_superpowers: {e}", file=sys.stderr)
         return 1
@@ -1018,7 +1051,7 @@ def cmd_scaffold_investigation(args: argparse.Namespace) -> int:
     try:
         # viva-superpowers' scaffold_investigation_from_wrapper prints `wrote: <path>`
         # progress lines to stdout. This verb's stdout is a machine-readable JSON
-        # contract (the /viva-expert skill parses it), so route the scaffold's own
+        # contract (the /viva:model skill parses it), so route the scaffold's own
         # chatter to stderr — keep it visible to humans, off the JSON channel.
         import contextlib
         with contextlib.redirect_stdout(sys.stderr):
@@ -1130,6 +1163,8 @@ def _serve_detached(workspace: Path, args: argparse.Namespace) -> int:
         cmd += ["--backend-base-url", args.backend_base_url]
     if getattr(args, "no_chat", False):
         cmd += ["--no-chat"]
+    if getattr(args, "idle_timeout", None) is not None:
+        cmd += ["--idle-timeout", str(args.idle_timeout)]
 
     with open(log_file, "wb") as log:
         proc = subprocess.Popen(  # noqa: S603
@@ -1395,8 +1430,63 @@ def cmd_render_loom(args: argparse.Namespace) -> int:
     return 0 if ok == len(jobs) else 1
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="vivarium-workbench")
+#: Subcommands that can dispatch to, or look runs up on, a remote backend: they refuse a process configured for two
+#: (``backends.config.check_config``) or asking for hosted workers no provider supplies. The others do not
+#: dispatch or look up runs (a few may still read the configured URL for a hosted env worker, unchanged), so a stale
+#: alias in the shell must not stop them. A provider's subcommands say which they are (``Command.uses_backend``, see
+#: :func:`_backend_commands`). ``tests/test_backends_startup.py`` requires every subcommand to be in exactly one set.
+BACKEND_COMMANDS = frozenset({"serve", "server-restart", "run", "rerun", "run-composite"})
+NO_BACKEND_COMMANDS = frozenset({
+    "add-dashboard", "audit", "catalog-add", "compose-entry", "doctor", "gen-readme", "logs", "migrate-artifacts",
+    "migrate-fields", "migrate-investigations", "migrate-studies", "prepare-investigation", "render-loom",
+    "render-viz", "runs", "scaffold-investigation", "scaffold-workspace", "server-open", "server-status",
+    "server-stop", "smoke", "status", "sync", "warm-catalog", "workspace-trust",
+})
+
+
+def _provider_commands() -> "tuple[Command, ...]":
+    """The active providers' subcommands (step P2 CLI). A provider that fails to load costs only its own subcommands,
+    with a warning: it must not take ``doctor``, ``migrate-*`` or ``gen-readme`` down with it. (When the provider
+    itself is broken, the backend commands still refuse to start: ``check_worker_config`` asks the providers again.
+    A broken ``cli()`` alone costs only the subcommands.)"""
+    from vivarium_workbench.lib.backends import provider as _provider
+
+    try:
+        return tuple(c for p in _provider.providers() for c in p.cli())
+    except Exception as e:  # noqa: BLE001 - see docstring
+        print(f"warning: the backend provider's subcommands failed to load ({type(e).__name__}: {e}); they are unavailable",
+              file=sys.stderr)
+        return ()
+
+
+def _backend_commands(commands: "Sequence[Command]") -> "frozenset[str]":
+    """:data:`BACKEND_COMMANDS` plus the provider subcommands that reach a backend (``Command.uses_backend``)."""
+    return BACKEND_COMMANDS | {c.name for c in commands if c.uses_backend}
+
+
+#: Appended to argparse's "invalid choice" when no provider added subcommands (providers off, the plugin absent, or
+#: a provider that failed to load): the command asked for may be a provider's. It names no command (step P3 C1).
+NO_PROVIDER_HINT = "provider subcommands are unavailable: no backend provider is active"
+
+
+class _Parser(argparse.ArgumentParser):
+    """``argparse.ArgumentParser`` that adds :data:`NO_PROVIDER_HINT` to an unknown subcommand's error when no
+    provider subcommands were added."""
+
+    no_provider_hint = False
+
+    def error(self, message: str):  # type: ignore[override]
+        if self.no_provider_hint and "invalid choice" in message:
+            message = f"{message}\n({NO_PROVIDER_HINT})"
+        super().error(message)
+
+
+def _build_parser(commands: "Sequence[Command] | None" = None) -> argparse.ArgumentParser:
+    """The CLI parser; ``commands`` are the providers' subcommands (default: :func:`_provider_commands`)."""
+    if commands is None:
+        commands = _provider_commands()
+    parser = _Parser(prog="vivarium-workbench")
+    parser.no_provider_hint = not commands
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_serve = sub.add_parser("serve", help="Serve the dashboard for a workspace")
@@ -1446,16 +1536,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_serve.add_argument(
         "--backend-base-url", default=None, metavar="URL",
-        help="Base URL of the compute backend (a viva-api / viva-core deployment, e.g. "
-             "https://sms.cam.uchc.edu) that runs, tracks and returns this workspace's "
-             "simulations. Sets VIVARIUM_WORKBENCH_BACKEND_BASE_URL; overrides the "
-             "VIVA_API_BASE / SMS_API_BASE aliases. The UI and chat stay local. "
+        help="Base URL of the compute backend that runs, tracks and returns this workspace's "
+             "simulations. Sets VIVARIUM_WORKBENCH_BACKEND_BASE_URL; a backend provider "
+             "setting that names a different URL is refused at start-up. The UI and chat stay local. "
              "Credentials in the URL are refused.",
     )
     p_serve.add_argument(
         "--detach", action="store_true",
         help="Launch the dashboard in the background (writes .pbg/server/server-info, "
              "prints the URL, and returns) instead of running in the foreground.",
+    )
+    p_serve.add_argument(
+        "--idle-timeout", type=float, default=None, metavar="MINUTES",
+        help="Self-shutdown after this many minutes with no HTTP requests, so a detached "
+             "server does not linger after everyone stops using it (sets/overrides "
+             "VIVARIUM_WORKBENCH_IDLE_TIMEOUT). 0 disables. Default: a loopback local server "
+             "reaps itself after ~90 min idle; a 0.0.0.0 / --base-path deployment stays up "
+             "unless you set this explicitly.",
     )
     p_serve.add_argument("--open", action="store_true",
                          help="Open the dashboard in a browser after it is ready (with --detach).")
@@ -1569,30 +1666,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="Override dashboard URL (default: auto-detect)")
     p_prep.set_defaults(func=cmd_prepare_investigation)
 
-    p_remote = sub.add_parser(
-        "run-remote",
-        help="Export a composite and run it on sms-api (requires pushed git tree)",
-    )
-    p_remote.add_argument(
-        "--workspace", default=".", help="Path to workspace root (default: cwd)"
-    )
-    p_remote.add_argument(
-        "composite",
-        help="Composite id (e.g. pbg_my_ws.composites.my_composite)",
-    )
-    p_remote.add_argument(
-        "--sms-api-url", default=None,
-        help="Override the sms-api base URL (default: from workspace config or http://localhost:8080)",
-    )
-    p_remote.add_argument(
-        "--poll-interval", type=float, default=10.0,
-        help="Seconds between status polls (default: 10)",
-    )
-    p_remote.add_argument(
-        "--dest", default=None,
-        help="Directory for the landed results.zip (default: <workspace>/.pbg/remote-results/)",
-    )
-    p_remote.set_defaults(func=cmd_run_remote)
+    # The providers' subcommands (step P2 CLI: the SMS provider's ``run-remote``), at the slot ``run-remote`` had.
+    for c in commands:
+        if c.name in sub.choices or c.name in BACKEND_COMMANDS | NO_BACKEND_COMMANDS:
+            raise RuntimeError(f"provider subcommand {c.name!r} collides with a core subcommand")
+        p_provided = sub.add_parser(c.name, help=c.help)
+        c.configure(p_provided)
+        p_provided.set_defaults(func=c.run)
 
     p_sync = sub.add_parser(
         "sync",
@@ -1669,6 +1749,12 @@ def main(argv: list[str] | None = None) -> int:
     _add_common(pl)
     pl.set_defaults(func=cmd_runs)
 
+    prv = sub.add_parser("render-viz", help="Render one declared figure of a study (stamps provenance)")
+    prv.add_argument("slug")
+    prv.add_argument("--viz", required=True, help="visualization name")
+    _add_common(prv)
+    prv.set_defaults(func=cmd_render_viz)
+
     pst = sub.add_parser("status", help="Show one run's state + progress")
     pst.add_argument("run_id")
     _add_common(pst)
@@ -1691,6 +1777,26 @@ def main(argv: list[str] | None = None) -> int:
     p_genrdm.add_argument("--readme", default=None, metavar="PATH",
                           help="README path (default: <workspace>/README.md)")
     p_genrdm.set_defaults(func=cmd_gen_readme)
+
+    p_centry = sub.add_parser(
+        "compose-entry",
+        help="Print the compose-api registry entry for this workspace, derived from the workspace itself "
+             "(or, with --check, how the registry's existing entry differs from it)",
+    )
+    p_centry.add_argument("--workspace", default=".", help="Path to workspace root (default: cwd)")
+    p_centry.add_argument("--level", default="listed", choices=["listed", "installable", "tested"],
+                          help="the level to write (default: listed; raising it needs evidence in the PR)")
+    p_centry.add_argument("--evidence", action="append", metavar="TEXT",
+                          help="what supports the level, for the entry's `evidence` (repeat for several); a level above "
+                               "listed needs it, because compose-api's tests refuse an entry without it")
+    p_centry.add_argument("--registry", default=None, metavar="URL|FILE",
+                          help="a compose-api base URL, a JSON list of entries, or manifest.yaml: reuses the id the "
+                               "registry already gives this repository, and is what --check compares with")
+    p_centry.add_argument("--check", action="store_true",
+                          help="report how the registry's entry for this repository differs from the workspace "
+                               "(needs --registry); exit 1 on an error")
+    p_centry.add_argument("--json", action="store_true", help="emit the entry and findings as JSON")
+    p_centry.set_defaults(func=cmd_compose_entry)
 
     p_audit = sub.add_parser(
         "audit",
@@ -1838,8 +1944,38 @@ def main(argv: list[str] | None = None) -> int:
                                     "Normally set per study via `loom: {style: minimal}`.")
     p_render_loom.set_defaults(func=cmd_render_loom)
 
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    commands = _provider_commands()
+    parser = _build_parser(commands)
     args = parser.parse_args(argv)
-    return args.func(args)
+    from vivarium_workbench.lib.errors import APIError
+    from vivarium_workbench.lib.backend_config import BackendConfigError
+    from vivarium_workbench.lib.backends import config as backend_cfg
+
+    if args.cmd in _backend_commands(commands):
+        try:
+            # serve's --backend-base-url replaces the named env var for that process, so it is the one compared
+            backend_cfg.check_config(getattr(args, "backend_base_url", None))
+            # Hosted env workers asked for but no provider supplies them (step P2): refuse, never run Local. serve
+            # checks in cmd_serve / serve_fastapi instead, once per process (after logging is set up).
+            if args.cmd != "serve":
+                from vivarium_workbench.lib.env_worker_launcher import check_worker_config
+                check_worker_config()
+        except BackendConfigError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 2
+        except ImportError as e:  # an installed but broken backend plugin: say so, never a bare traceback
+            print(f"ERROR: the backend plugin failed to load: {type(e).__name__}: {e}", file=sys.stderr)
+            return 2
+
+    try:
+        return args.func(args)
+    except APIError as e:  # a refusal the routes answer with its own status (502: the backend named for this run is down)
+        _emit(e.to_body(), getattr(args, "json", False))
+        return 1
 
 
 if __name__ == "__main__":

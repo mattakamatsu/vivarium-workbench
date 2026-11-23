@@ -22,27 +22,36 @@ from pydantic import BaseModel, ConfigDict, Field
 # Which emitter wrote a run's store (derived from its store path).
 EmitterKind = Literal["xarray", "parquet", "sqlite"]
 
-# sms-api job lifecycle (JobStatus enum, mirrored).
-RemoteJobStatus = Literal[
-    "unknown", "waiting", "pending", "queued",
-    "running", "completed", "cancelled", "failed",
-]
-
 
 class RemoteOrigin(BaseModel):
-    """Provenance of a run executed on a remote deployment (sms-api).
+    """Provenance of a run executed on a remote deployment (a remote backend).
 
     Built in ``lib/simulations_index.py`` ``_row_to_dict`` from the run's
     ``params_json`` provenance.
     """
 
     deployment: str            # prov["source"], e.g. "smsvpctest"
-    # sms-api's integer simulation id, or a /viva/v1 run's own id (the backend's string, e.g.
-    # "simulation-E9Ec819") while that run is dispatched and not yet landed.
+    # The run's id on its backend: opaque, whatever its form (an SMS simulation's integer, a /viva/v1 run's
+    # "simulation-E9Ec819"); the run's record, not this form, says which backend ran it.
     simulation_id: Union[int, str]
     experiment_id: Optional[str] = None
     backend: Optional[str] = None       # e.g. "ray"
     s3_uri: Optional[str] = None
+    # The run's own features (step P3 F0): the optional facets of the backend that ran it, among "artifacts" and
+    # "analyses" (``lib/backends/features.run_features``). They only hide optional controls on the row.
+    features: list[str] = []
+
+
+class BackendFeatures(BaseModel):
+    """``GET /api/backend/features`` payload (step P3 F0, ``lib/backends/features.process_features``).
+
+    The features this process's active backends declare, sorted: the optional facets some active backend has
+    (``listing``, ``artifacts``, ``analyses``, ``builds``) and each provider's own UI features. Empty with providers
+    off or the plugin absent. A registry read: no network call. Features only hide optional controls; no dispatch or
+    run-target decision reads them.
+    """
+
+    features: list[str]
 
 
 class StudyRef(BaseModel):
@@ -119,10 +128,10 @@ class SimRow(BaseModel):
 
 
 class RemoteSourceState(BaseModel):
-    """Provenance of the remote (sms-api) runs merged into the Simulations DB.
+    """Provenance of the remote backend's runs merged into the Simulations DB.
 
-    Lets the Runs tab show "GovCloud runs as of HH:MM (refreshing…)" instead of a
-    spinner, and stay honest when the tunnel is down — the fetch is
+    Lets the Runs tab show "remote runs as of HH:MM (refreshing…)" instead of a
+    spinner, and stay honest when the backend is unreachable — the fetch is
     stale-while-revalidate, so the payload never blocks on it.
     """
 
@@ -149,28 +158,6 @@ class SimulationsPayload(BaseModel):
     total: Optional[int] = None
     offset: int = 0
     limit: Optional[int] = None
-
-
-class RemoteRunStep(BaseModel):
-    """One pipeline step of a remote run. ``name`` is one of STEP_NAMES."""
-
-    name: str                  # push | build | run | poll | download | land
-    status: str                # pending | running | ok | error | ...
-    message: str = ""
-
-
-class RemoteRunJob(BaseModel):
-    """A remote-run job (``lib/remote_run_jobs.py`` ``RemoteRunJob.to_dict``)."""
-
-    job_id: str
-    study: str
-    status: RemoteJobStatus
-    steps: list[RemoteRunStep]
-    run_id: Optional[str] = None
-    simulation_id: Optional[int] = None
-    error: Optional[str] = None
-    started_at: Optional[str] = None
-    completed_at: Optional[str] = None
 
 
 class ChartPayload(BaseModel):
@@ -210,10 +197,15 @@ class StudyChartsPayload(BaseModel):
     study: str
     schema_version: Optional[Any] = None
     charts: list[ChartPayload]
+    # Figureless per-test cards (derived-scalar readouts / unresolved gates) —
+    # gate RESULTS graded from run data, surfaced under Simulations › Results
+    # rather than the Visualizations tab.
+    gate_results: list[ChartPayload] = []
     db_exists: bool
     data_store: Optional[str] = None
     static_count: int
     live_count: int
+    gate_result_count: int = 0
 
 
 class InvestigationSummary(BaseModel):
@@ -230,6 +222,11 @@ class InvestigationSummary(BaseModel):
     # Authored verdict rollup (executive.verdict_status, else status) so the
     # sidebar can badge each card without fetching the full detail.
     verdict_status: Optional[str] = None
+    # "authored" | "derived" (roll-up of member run-aware verdicts)
+    verdict_status_source: Optional[str] = None
+    # Open/Closed: authored status closed/archived, else the engine's closure.
+    closed: Optional[bool] = None
+    closure_source: Optional[str] = None
     effective_status: Optional[str] = None
     description: Optional[str] = None
     question: Optional[str] = None
@@ -311,6 +308,8 @@ class SavedViz(BaseModel):
     n_placed: Optional[int] = None
     created: Optional[int] = None
     viewer_url: Optional[str] = None  # set only when ui.viz_viewer_urls maps it
+    # set only when ui.viz_viewer_bundle names a local 3D-viewer package
+    viewer_bundle_package: Optional[str] = None
 
 
 class ReportCard(BaseModel):
@@ -326,7 +325,6 @@ class ReportCard(BaseModel):
 class SavedVisualizationsPayload(BaseModel):
     """``GET /api/saved-visualizations`` payload (lib.saved_visualizations)."""
 
-    parsimony_available: bool = False
     saved: list[SavedViz] = []
     report_cards: list[ReportCard] = []
 
@@ -334,10 +332,10 @@ class SavedVisualizationsPayload(BaseModel):
 class AnalysisToolsPayload(BaseModel):
     """``GET /api/analysis-tools`` payload — the tools-first Analysis Tools tab.
 
-    Composed by ``lib.analysis_tools.build_analysis_tools``: external
-    contributed viewers + built-in tools (data-explorer, parsimony-viewer),
-    each capability-matched to candidate runs/studies. Tool shapes vary
-    (external viewers carry extra fields), so unknown keys are preserved.
+    Composed by ``lib.analysis_tools.build_analysis_tools``: contributed viewers
+    (a package's ``workbench_viewers``, incl. the 3D viewer) + core built-in
+    tools, each capability-matched to candidate runs/studies. Tool shapes vary
+    (viewers carry extra fields), so unknown keys are preserved.
     """
 
     model_config = ConfigDict(extra="allow")
@@ -818,7 +816,7 @@ class StudyRigor(BaseModel):
     """``GET /api/study-rigor`` payload (lib.rigor_views.build_study_rigor, Fable G5).
 
     The per-study evidence & rigor scorecard from
-    ``viva_superpowers.rigor.study_rigor`` (``dimensions`` / ``score`` /
+    ``discovery_engine.reporting.rigor.study_rigor`` (``dimensions`` / ``score`` /
     ``summary`` / ``study_type`` / ``mode`` / ``descriptive``), or the
     ``{"unavailable": true, "reason": ...}`` degrade shape when rigor could not
     be computed (missing dependency, malformed spec, ...) — never a fabricated
@@ -833,7 +831,7 @@ class InvestigationRigor(BaseModel):
     """``GET /api/investigation-rigor`` payload (lib.rigor_views.build_investigation_rigor).
 
     The rigor roll-up across member studies from
-    ``viva_superpowers.rigor.investigation_rigor`` (``dimensions`` / ``per_study``
+    ``discovery_engine.reporting.rigor.investigation_rigor`` (``dimensions`` / ``per_study``
     / ``score`` / ``summary``), or one of the 200-shaped error fallbacks.  Like
     :class:`StudyRigor`, a pure pass-through (``extra="allow"``, no declared
     fields) so nothing is stripped or injected.
@@ -935,7 +933,7 @@ class BandProvenanceMissing(BaseModel):
     (lib.cite_bands_views.build_band_provenance_missing).
 
     Shape: ``{study, missing: [{name, kind, band, field_path}]}`` — exactly
-    ``viva_superpowers.band_provenance.bands_missing_provenance``'s output,
+    ``discovery_engine.study.band_provenance.bands_missing_provenance``'s output,
     wrapped with the resolved study slug. Empty ``missing`` means every band
     is already cited.
 
@@ -1315,31 +1313,15 @@ class VisualizationInstances(BaseModel):
 class RemoteHealth(BaseModel):
     """``GET /api/source/remote-health`` payload (lib.workspace_deps_views.remote_health).
 
-    Reachability + config status of the remote sms-api endpoint (``SMS_API_BASE``)
+    Reachability + config status of the configured remote backend
     for the Source panel's health indicator. Always HTTP 200; never raises.
     """
 
     configured: bool
-    base_url: str
+    base_url: str | None  # None: no URL to ask (no backend named, no active provider supplies one)
     reachable: bool
     version: str | None = None
     error: str | None = None
-
-
-class SourceBuilds(BaseModel):
-    """``GET /api/source/builds`` payload (lib.workspace_deps_views.build_source_builds).
-
-    Best-effort remote build list: ``{builds: [...], error: str|null}``.  Always
-    HTTP 200 — ``builds`` is empty and ``error`` carries a reason when the
-    sms-api is unreachable.
-
-    Pure pass-through (``extra="allow"``, no declared fields) so build-entry
-    keys (simulator_id, repo, branch, commit, label, …) survive verbatim.
-
-    Source: ``lib.workspace_deps_views.build_source_builds``.
-    """
-
-    model_config = ConfigDict(extra="allow")
 
 
 class ProvenanceManifest(BaseModel):
@@ -1513,6 +1495,32 @@ class StudyVariantDeleteBody(BaseModel):
     variant: Optional[str] = None
 
 
+class StudyFindingAddBody(BaseModel):
+    """POST /api/study-finding-add
+
+    {study|investigation, statement, status?, kind?, explanation?}
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    study: Optional[str] = None
+    investigation: Optional[str] = None
+    statement: Optional[str] = None
+    status: Optional[str] = None
+    kind: Optional[str] = None
+    explanation: Optional[str] = None
+
+
+class StudyFindingDeleteBody(BaseModel):
+    """POST /api/study-finding-delete {study|investigation, id}"""
+
+    model_config = ConfigDict(extra="allow")
+
+    study: Optional[str] = None
+    investigation: Optional[str] = None
+    id: Optional[str] = None
+
+
 class StudyVariantSetParamsBody(BaseModel):
     """POST /api/study-variant-set-params {name|study|investigation, variant, parameter_overrides}"""
 
@@ -1527,6 +1535,21 @@ class StudyVariantSetParamsBody(BaseModel):
 
 class StudyBaselineAddBody(BaseModel):
     """POST /api/study-baseline-add {study|investigation, name, composite, params?}"""
+
+    model_config = ConfigDict(extra="allow")
+
+    study: Optional[str] = None
+    investigation: Optional[str] = None
+    name: Optional[str] = None
+    composite: Optional[str] = None
+    params: Optional[dict] = None
+
+
+class StudyBaselineSetBody(BaseModel):
+    """POST /api/study-baseline-set {study|investigation, name, composite?, params?}
+
+    In-place repoint of an existing baseline entry (preserves its name).
+    """
 
     model_config = ConfigDict(extra="allow")
 
@@ -1662,7 +1685,7 @@ class StudyReadoutMigrateBody(BaseModel):
     """POST /api/study-readout-migrate {study, write?, apply?}
 
     ``write`` (or its alias ``apply``) defaults to ``False`` (dry-run),
-    mirroring ``viva_superpowers.readout_migration.migrate_study_file``'s own
+    mirroring ``discovery_engine.study.readout_migration.migrate_study_file``'s own
     ``write`` keyword.
     """
 
@@ -1679,7 +1702,7 @@ class StudyFindingsPopulateBody(BaseModel):
     Fills only ABSENT code-owned finding slots from ``computed_outcomes`` +
     band + readouts (inherently fill-absent-only + idempotent — no dry-run
     flag; mirrors
-    ``viva_superpowers.finding_observations.populate_finding_observations``).
+    ``discovery_engine.study.finding_observations.populate_finding_observations``).
     """
 
     model_config = ConfigDict(extra="allow")
@@ -1691,7 +1714,7 @@ class StudyFindingsPopulateResult(BaseModel):
     """``POST /api/study-findings-populate-observations`` response.
 
     Shape is exactly
-    ``viva_superpowers.finding_observations.populate_finding_observations``'s
+    ``discovery_engine.study.finding_observations.populate_finding_observations``'s
     ``{filled, skipped}`` plus the resolved ``study`` slug.
 
     Source: ``lib.finding_observations_views.study_findings_populate_observations``.
@@ -1812,7 +1835,7 @@ class StudyFindingsResult(BaseModel):
 
 class StudyReadoutMigrationStatusResult(BaseModel):
     """GET /api/study-readout-migration-status result — verbatim passthrough of
-    ``viva_superpowers.readout_migration.readout_migration_status`` (three
+    ``discovery_engine.study.readout_migration.readout_migration_status`` (three
     buckets classifying a study's readouts) plus the resolved ``study`` slug.
     PURE read: never modifies study.yaml.
 
@@ -1862,6 +1885,64 @@ class FeedbackRecordActionResult(BaseModel):
     kind: Optional[str] = None
 
 
+class FeedbackSaveBody(BaseModel):
+    """POST /api/feedback-save — a collected inline-feedback payload from the
+    study page's capture widget (``static/study-feedback.js``).
+
+    Canonical ingest shape: ``{meta:{investigation, study?, reviewer?,
+    generated_at?, ...}, annotations:{section_id: [{author, text, ts, ...}]}}``.
+    Wraps ``viva_superpowers.feedback_import.write_feedback_payload``, which
+    writes it under ``investigations/<inv>/feedback/<ts>.yaml``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    meta: dict[str, Any] = {}
+    annotations: dict[str, Any] = {}
+
+
+class FeedbackSaveResult(BaseModel):
+    """``POST /api/feedback-save`` response: ``{saved, path}`` on success;
+    failures carry ``error`` via ``extra="allow"``.
+
+    Source: ``lib.feedback_save_views.feedback_save``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    saved: bool = False
+    path: Optional[str] = None
+
+
+class ProseEditBody(BaseModel):
+    """POST /api/prose-edit — write one whitelisted prose field back into a
+    study.yaml / investigation.yaml (comment-preserving).
+
+    Body ``{kind: study|investigation, slug, field, value}``. The inline-edit
+    client (``static/inline-edit.js``) sends it when a tagged field is saved.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    kind: Optional[str] = None
+    slug: Optional[str] = None
+    field: Optional[str] = None
+    value: Optional[str] = None
+
+
+class ProseEditResult(BaseModel):
+    """``POST /api/prose-edit`` response: ``{saved, file}`` on success; failures
+    carry ``error`` via ``extra="allow"``.
+
+    Source: ``lib.prose_edit_views.prose_edit``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    saved: bool = False
+    file: Optional[str] = None
+
+
 # --- viva-investigation rewire endpoint (Phase 2.1h) -----------------------
 
 
@@ -1872,7 +1953,7 @@ class ISetCloseBody(BaseModel):
     investigation YAML (``status: closed`` + ``closed_at`` + ``report_url`` +
     ``contributors[]``), commits on the investigation branch, and — unless
     ``no_pr`` — opens/refreshes a PR (NEVER ``--auto``). Wraps
-    ``viva_superpowers.investigation_close.close_investigation``.
+    ``discovery_engine.investigation.close.close_investigation``.
     """
 
     model_config = ConfigDict(extra="allow")
@@ -1906,7 +1987,7 @@ class BandProvenanceSetBody(BaseModel):
     ``cites`` is a non-empty list of bib_keys (required — this is the
     ``/viva-cite-bands`` skill's write op). ``calibration_anchor`` is an
     optional object, written verbatim when provided (mirrors
-    ``viva_superpowers.band_provenance.set_band_provenance``'s keyword).
+    ``discovery_engine.study.band_provenance.set_band_provenance``'s keyword).
     """
 
     model_config = ConfigDict(extra="allow")
@@ -1979,6 +2060,16 @@ class IsetCloneBody(BaseModel):
 
 class InvestigationDeleteBody(BaseModel):
     """POST /api/investigation-delete {name} (also accepts study / investigation aliases)"""
+
+    model_config = ConfigDict(extra="allow")
+
+    name: Optional[str] = None
+    study: Optional[str] = None
+    investigation: Optional[str] = None
+
+
+class StudyDeleteBody(BaseModel):
+    """POST /api/study-delete {name} (also accepts study / investigation aliases)"""
 
     model_config = ConfigDict(extra="allow")
 
@@ -2545,50 +2636,6 @@ class SourceSwitchSource(BaseModel):
 SourceSwitchResponse.model_rebuild()
 
 
-class BuildRemoteRequest(BaseModel):
-    """POST /api/source/build-remote request body — ``{"repo", "branch"}``.
-
-    Registers a repo+branch HEAD as an sms-api build. Empty repo/branch are
-    rejected with HTTP 400 by the route's lib builder.
-    """
-
-    model_config = ConfigDict(extra="allow")
-
-    repo: str = ""
-    branch: str = ""
-
-
-class BuildRemoteResponse(BaseModel):
-    """200-path payload for ``POST /api/source/build-remote``.
-
-    ``{"ok": True, "simulator_id": <id|null>, "repo", "branch", "commit"}``.
-    The non-200 error paths (``{"error": ...}``, HTTP 400/502) are returned via
-    ``JSONResponse``, not this model.
-
-    Source: ``lib.source_build_views.build_remote``.
-    """
-
-    model_config = ConfigDict(extra="allow")
-
-    ok: bool = True
-    simulator_id: Optional[int] = None
-    repo: str
-    branch: str
-    commit: str
-
-
-class SwitchBuildRequest(BaseModel):
-    """POST /api/source/switch-build request body — ``{"simulator_id"}``.
-
-    Materializes a build's workspace (cached) + re-points in-process. A missing
-    ``simulator_id`` is rejected with HTTP 400 by the route's lib builder.
-    """
-
-    model_config = ConfigDict(extra="allow")
-
-    simulator_id: Optional[int] = None
-
-
 class MaterializeRepoRequest(BaseModel):
     """POST /api/source/materialize-repo request body — ``{"repo", "ref"}``.
 
@@ -2600,36 +2647,6 @@ class MaterializeRepoRequest(BaseModel):
 
     repo: Optional[str] = None
     ref: Optional[str] = None
-
-
-class RemoteRunStartRequest(BaseModel):
-    """POST /api/remote-run-start request body.
-
-    ``{"study", "num_generations"?, "num_seeds"?, "run_parca"?}`` — submits a
-    remote sms-api pipeline job for the study.  An empty/missing ``study`` is
-    rejected with HTTP 400 by the route's lib builder.
-    """
-
-    model_config = ConfigDict(extra="allow")
-
-    study: str = ""
-    num_generations: Optional[int] = None
-    num_seeds: Optional[int] = None
-    run_parca: Optional[bool] = None
-
-
-class RemoteRunStartResponse(BaseModel):
-    """202-path payload for ``POST /api/remote-run-start`` — ``{"job_id": <id>}``.
-
-    The non-202 error paths (``{"error": ...}``, HTTP 401/400/409/404) are
-    returned via ``JSONResponse``, not this model.
-
-    Source: ``lib.remote_run_views.remote_run_start``.
-    """
-
-    model_config = ConfigDict(extra="allow")
-
-    job_id: str
 
 
 class AuthPayload(BaseModel):
@@ -2885,7 +2902,7 @@ class WorkLinkBranchResponse(BaseModel):
 # C-state-3h1: workspace-registry POST routes
 #   POST /api/workspaces/add /api/workspaces/forget /api/workspaces/cleanup-stale
 # All three edit the GLOBAL ~/.pbg workspace catalog via
-# viva_superpowers.workspace_catalog (no ws_root) through the pure
+# discovery_engine.integration.workspace_catalog (no ws_root) through the pure
 # lib.workspaces_mutations builders; every path (success AND error) is returned
 # via JSONResponse so the lib-returned status code is preserved verbatim.  The
 # request model's ``path`` is Optional so an omitted path reaches the lib
@@ -2948,7 +2965,7 @@ class RenderRequest(BaseModel):
 
     Phase 2.1d — makes ``/api/render`` a thin server-side equivalent of the old
     ``/viva-report`` skill's CLI render usage
-    (``viva_superpowers.report.render_workspace_report``):
+    (``discovery_engine.reporting.report.render_workspace_report``):
 
       * ``today`` — forwarded into the render as the generation date, for a
         byte-stable CI render (the old ``--today`` option).

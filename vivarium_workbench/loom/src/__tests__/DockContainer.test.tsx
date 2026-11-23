@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-//
 // DockContainer manages left/right dock zones around a canvas. Each panel can be
 // docked left↔right via a ⇄ header button and collapsed to a thin edge tab;
 // placement + zone widths persist to one localStorage blob.
@@ -37,7 +36,7 @@ const PANELS: DockPanelSpec[] = [
 ];
 
 function dockState() {
-  const raw = store.get('loom.dock.v1');
+  const raw = store.get('loom.dock.v3');
   return raw ? JSON.parse(raw) : null;
 }
 const leftZone = () => document.querySelector('.loom-dock-zone-left') as HTMLElement | null;
@@ -84,7 +83,7 @@ describe('DockContainer', () => {
 
   it('restores persisted placement on a fresh mount', () => {
     // Pre-seed: process docked right + collapsed.
-    store.set('loom.dock.v1', JSON.stringify({
+    store.set('loom.dock.v3', JSON.stringify({
       panels: {
         process: { side: 'right', collapsed: true },
         inspector: { side: 'right', collapsed: false },
@@ -100,7 +99,7 @@ describe('DockContainer', () => {
   });
 
   it('ignores a stale persisted id the specs no longer declare', () => {
-    store.set('loom.dock.v1', JSON.stringify({
+    store.set('loom.dock.v3', JSON.stringify({
       panels: { ghost: { side: 'left', collapsed: false }, process: { side: 'right', collapsed: false } },
       widths: { left: 300, right: 300 },
     }));
