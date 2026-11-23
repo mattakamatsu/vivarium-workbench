@@ -31,7 +31,9 @@ EXCLUDED_OPERATIONS = [
     ("GET", "/api/study/{slug}/outputs.zip"), ("GET", "/api/workspaces"), ("POST", "/api/ai/credentials"),
     ("POST", "/api/ai/ollama-models"), ("POST", "/api/ai/select"), ("POST", "/api/auth/github/logout"),
     ("POST", "/api/auth/github/start"), ("POST", "/api/auth/github/token"), ("POST", "/api/branch/push"),
-    ("POST", "/api/chat/turn"), ("POST", "/api/expert-doc"), ("POST", "/api/remote-run-build"),
+    ("POST", "/api/chat/turn"), ("POST", "/api/expert-doc"),
+    ("POST", "/api/mira/promote"),   # knowledge layer: accepting a candidate is the human gate
+    ("POST", "/api/remote-run-build"),
     ("POST", "/api/remote-run-start"), ("POST", "/api/source/build-remote"), ("POST", "/api/source/materialize-repo"),
     ("POST", "/api/source/switch"), ("POST", "/api/source/switch-build"), ("POST", "/api/work-create-pr"),
     ("POST", "/api/work-link-branch"), ("POST", "/api/work-push"), ("POST", "/api/workspaces/add"),
@@ -43,6 +45,7 @@ EXCLUDED_OPERATIONS = [
 CAPABILITIES_EXCLUDED = [
     "tag: AI", "tag: Auth", "tag: Downloads (reads)", "/api/ai/", "/api/chat/", "/api/events", "/api/source/",
     "/api/workspaces", "/api/branch/push", "/api/composite-run/{run_id}/download", "/api/expert-doc",
+    "/api/mira/promote",
     "/api/remote-run-build", "/api/remote-run-start", "/api/simulation-run-download", "/api/study-analysis-zip",
     "/api/work-create-pr", "/api/work-link-branch", "/api/work-push",
 ]
