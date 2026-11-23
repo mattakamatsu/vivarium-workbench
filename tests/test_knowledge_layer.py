@@ -555,5 +555,10 @@ def test_in_app_assistant_cannot_accept_candidates():
     """Accepting or rejecting a candidate is the human gate: the model never sees the route."""
     ai_tools = pytest.importorskip("vivarium_workbench.lib.ai_tools", exc_type=ImportError)
     tags = ["Knowledge layer (mockup)"]
-    assert ai_tools.is_excluded("/api/mira/promote", tags, "post")
-    assert not ai_tools.is_excluded("/api/mira/propose", tags, "post")   # proposing stays approval-gated
+    app = create_app()
+    paths = ai_tools.excluded_paths(app)      # the core's list plus what backend providers declare
+    assert ai_tools.is_excluded("/api/mira/promote", tags, "post", paths=paths)
+    assert not ai_tools.is_excluded("/api/mira/propose", tags, "post", paths=paths)   # proposing stays approval-gated
+    # ...and the same holds for the index the assistant's tools are actually built from
+    routes = {op["path"] for op in ai_tools.build_index(app).values()}
+    assert "/api/mira/promote" not in routes and "/api/mira/propose" in routes
